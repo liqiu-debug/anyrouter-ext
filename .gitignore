@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+._*
+
+# Chrome extension packaging & keys
+*.pem
+*.crx
+*.zip
+
+# Environment & logs
+.env
+.env.*
+*.log
+
+# IDE & dependencies
+.vscode/
+.idea/
+node_modules/

@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AnyRouter 模型状态</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- Top Header -->
+      <header class="topbar">
+        <div class="brand">
+          <img src="../icons/icon32.png" alt="Logo" class="brand-logo" />
+          <div class="brand-text">
+            <div class="brand-title-row">
+              <span class="brand-title">AnyRouter 状态</span>
+              <span id="conn-dot" class="conn-dot" title="连接状态"></span>
+            </div>
+            <div id="last-updated-text" class="brand-sub">准备就绪</div>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="btn-refresh" class="icon-btn" type="button" title="立即刷新">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
+          </button>
+          <button id="btn-open-checkin" class="icon-btn" type="button" title="每日签到">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="18" rx="2" />
+              <line x1="16" y1="2" x2="16" y2="6" />
+              <line x1="8" y1="2" x2="8" y2="6" />
+              <line x1="3" y1="10" x2="21" y2="10" />
+              <path d="M9 16l2 2 4-4" />
+            </svg>
+            <span id="checkin-nav-dot" class="nav-dot is-pending"></span>
+          </button>
+          <button id="btn-open-models" class="icon-btn" type="button" title="自定义选择模型">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="14" width="7" height="7" rx="1.5" />
+              <rect x="3" y="14" width="7" height="7" rx="1.5" />
+            </svg>
+            <span id="selected-count-badge" class="btn-badge">0</span>
+          </button>
+          <button id="btn-open-settings" class="icon-btn" type="button" title="设置与鉴权">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
+          <button id="btn-open-site" class="icon-btn" type="button" title="打开中转站定价页">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+              <polyline points="15 3 21 3 21 9" />
+              <line x1="10" y1="14" x2="21" y2="3" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- View 1: Monitor -->
+      <main id="view-monitor" class="view">
+        <section class="controls-strip">
+          <div id="hours-segmented" class="segmented" role="group" aria-label="统计时间窗口">
+            <button class="seg-btn" type="button" data-hours="1">1h</button>
+            <button class="seg-btn" type="button" data-hours="6">6h</button>
+            <button class="seg-btn" type="button" data-hours="12">12h</button>
+            <button class="seg-btn is-active" type="button" data-hours="24">24h</button>
+          </div>
+          <div class="site-host-pill" id="site-host-pill" title="当前中转站">anyrouter.top</div>
+        </section>
+
+        <section class="checkin-strip" aria-label="每日签到状态">
+          <div class="checkin-strip-info" id="checkin-strip-open" role="button" tabindex="0">
+            <span id="checkin-strip-dot" class="checkin-strip-dot is-pending"></span>
+            <span id="checkin-strip-text" class="checkin-strip-text">正在检查今日签到状态...</span>
+            <span id="checkin-auto-tag" class="checkin-auto-tag" hidden></span>
+          </div>
+          <div class="checkin-strip-actions">
+            <button id="btn-quick-checkin" class="primary-btn is-xs" type="button">立即签到</button>
+            <button id="btn-checkin-detail" class="ghost-btn is-xs" type="button">签到详情</button>
+          </div>
+        </section>
+
+        <section class="summary-grid" aria-label="概览指标">
+          <div class="summary-card">
+            <div class="summary-label">已选模型分布</div>
+            <div class="summary-pills" id="summary-distribution">
+              <span class="pill is-healthy">正常 0</span>
+              <span class="pill is-degraded">波动 0</span>
+              <span class="pill is-down">异常 0</span>
+            </div>
+          </div>
+          <div class="summary-card">
+            <div class="summary-label">全站成功率</div>
+            <div class="summary-value" id="summary-rate">--</div>
+          </div>
+          <div class="summary-card">
+            <div class="summary-label">延迟 / 速率</div>
+            <div class="summary-value is-sub" id="summary-perf">-- / --</div>
+          </div>
+        </section>
+
+        <section class="toolbar">
+          <div class="search-wrap">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <input id="monitor-search" class="search-input" type="search" placeholder="搜索模型名..." autocomplete="off" />
+          </div>
+          <div class="filter-pills" id="filter-pills" role="group" aria-label="状态过滤">
+            <button class="chip-btn is-active" type="button" data-filter="all">全部</button>
+            <button class="chip-btn" type="button" data-filter="available">可用</button>
+            <button class="chip-btn" type="button" data-filter="issue">异常</button>
+          </div>
+          <select id="sort-select" class="sort-select" title="排序方式">
+            <option value="custom">自定义顺序</option>
+            <option value="rate_desc">成功率高→低</option>
+            <option value="rate_asc">成功率低→高</option>
+            <option value="latency_asc">延迟低→高</option>
+            <option value="name_asc">名称 A→Z</option>
+          </select>
+        </section>
+
+        <section id="error-banner" class="error-banner" hidden>
+          <div class="error-body">
+            <div id="error-title" class="error-title"></div>
+            <div id="error-desc" class="error-desc"></div>
+          </div>
+          <div id="error-actions" class="error-actions"></div>
+        </section>
+
+        <section id="model-list" class="model-list" aria-live="polite"></section>
+      </main>
+
+      <!-- View 2: Check-in -->
+      <section id="view-checkin" class="view" hidden>
+        <div class="subview-header">
+          <button id="btn-checkin-back" class="back-btn" type="button">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <polyline points="15 18 9 12 15 6" />
+            </svg>
+            <span>返回</span>
+          </button>
+          <div class="subview-title">每日签到</div>
+          <button id="btn-refresh-checkin" class="ghost-btn" type="button">刷新状态</button>
+        </div>
+
+        <div class="subview-scroll">
+          <div class="panel-card">
+            <div class="panel-row-between">
+              <div class="checkin-hero-title">
+                <span id="checkin-calendar-title" class="panel-label">本月签到日历</span>
+                <span id="checkin-hero-badge" class="status-badge is-nodata">检查中</span>
+              </div>
+              <button id="btn-open-profile-checkin" class="mini-btn" type="button">打开站内个人页</button>
+            </div>
+            <div class="calendar-weekdays">
+              <span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span>
+            </div>
+            <div id="checkin-calendar-grid" class="calendar-grid"></div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-row-between">
+              <div>
+                <div id="checkin-hero-date" class="hint-text"></div>
+                <div id="checkin-hero-reward" class="checkin-hero-reward">今日奖励：--</div>
+              </div>
+              <button id="btn-do-checkin" class="primary-btn" type="button">立即签到</button>
+            </div>
+
+            <div class="checkin-stats-grid">
+              <div class="checkin-stat-box">
+                <span class="metric-label">本月签到</span>
+                <span id="checkin-stat-month" class="metric-val">--</span>
+              </div>
+              <div class="checkin-stat-box">
+                <span class="metric-label">累计签到</span>
+                <span id="checkin-stat-total" class="metric-val">--</span>
+              </div>
+              <div class="checkin-stat-box">
+                <span class="metric-label">累计奖励</span>
+                <span id="checkin-stat-quota" class="metric-val">--</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-label">站点访问联动</div>
+            <label class="checkbox-row">
+              <input id="chk-auto-checkin-visit" type="checkbox" />
+              <span>打开/访问中转站完成验证时自动补签今日签到</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="chk-checkin-notify" type="checkbox" />
+              <span>联动自动签到完成后发送桌面通知</span>
+            </label>
+            <div id="checkin-linkage-info" class="schedule-info-box"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Model Picker -->
+      <section id="view-models" class="view" hidden>
+        <div class="subview-header">
+          <button id="btn-models-back" class="back-btn" type="button">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <polyline points="15 18 9 12 15 6" />
+            </svg>
+            <span>返回</span>
+          </button>
+          <div class="subview-title">
+            选择监控模型 <span id="models-picked-count" class="count-tag">0</span>
+          </div>
+          <button id="btn-sync-catalog" class="ghost-btn" type="button">同步站点模型</button>
+        </div>
+
+        <div class="subview-scroll">
+          <div class="panel-card">
+            <div class="panel-label">自定义添加模型（支持逗号、空格或换行分隔）</div>
+            <div class="inline-form">
+              <input id="custom-model-input" class="text-input" type="text" placeholder="例如：claude-opus-4-6, gpt-6.1-sol" />
+              <button id="btn-add-custom-model" class="primary-btn" type="button">添加</button>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-row-between">
+              <span class="panel-label">已选顺序（主页“自定义顺序”将按此排列）</span>
+              <div class="mini-actions">
+                <button id="btn-select-available" class="mini-btn" type="button">仅留可用</button>
+                <button id="btn-reset-default" class="mini-btn" type="button">恢复默认(19)</button>
+                <button id="btn-clear-models" class="mini-btn is-danger" type="button">清空</button>
+              </div>
+            </div>
+            <div id="selected-order-list" class="selected-order-list"></div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-row-between">
+              <span class="panel-label">全部候选模型</span>
+              <div class="mini-actions">
+                <button id="btn-select-filtered" class="mini-btn" type="button">全选当前筛选</button>
+              </div>
+            </div>
+            <input id="catalog-search" class="text-input is-sm" type="search" placeholder="筛选模型名称或厂商..." autocomplete="off" />
+            <div id="catalog-list" class="catalog-list"></div>
+          </div>
+
+          <label class="checkbox-row">
+            <input id="chk-show-extra" type="checkbox" />
+            <span>同时在主页显示未勾选但接口返回有流量的模型</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- View 4: Settings & Auth -->
+      <section id="view-settings" class="view" hidden>
+        <div class="subview-header">
+          <button id="btn-settings-back" class="back-btn" type="button">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <polyline points="15 18 9 12 15 6" />
+            </svg>
+            <span>返回</span>
+          </button>
+          <div class="subview-title">设置与鉴权</div>
+          <button id="btn-save-settings" class="primary-btn is-sm" type="button">保存</button>
+        </div>
+
+        <div class="subview-scroll">
+          <div class="panel-card">
+            <label class="panel-label" for="input-base-url">中转站地址</label>
+            <input id="input-base-url" class="text-input" type="url" placeholder="https://anyrouter.top" />
+            <div class="hint-text">修改为其他站点域名时，保存时将请求浏览器授权访问该域名。</div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-label">鉴权模式</div>
+            <div class="radio-group">
+              <label class="radio-row">
+                <input type="radio" name="auth-mode" value="auto" id="radio-auth-auto" />
+                <div>
+                  <div class="radio-title">自动复用浏览器登录态（推荐）</div>
+                  <div class="radio-desc">自动读取站点 Cookie 并续期短期 Access Token，无需反复手动粘贴。</div>
+                </div>
+              </label>
+              <label class="radio-row">
+                <input type="radio" name="auth-mode" value="manual" id="radio-auth-manual" />
+                <div>
+                  <div class="radio-title">手动 Bearer Token</div>
+                  <div class="radio-desc">使用固定或从抓包/cURL 中提取的 Authorization Token。</div>
+                </div>
+              </label>
+            </div>
+
+            <div id="auto-auth-panel" class="auth-diag-box">
+              <div id="auth-diag-lines" class="auth-diag-lines"></div>
+              <div class="auth-diag-actions">
+                <button id="btn-refresh-auth" class="ghost-btn" type="button">立即刷新登录态</button>
+                <button id="btn-open-login" class="ghost-btn" type="button">打开登录页</button>
+              </div>
+            </div>
+
+            <div id="manual-token-panel" class="manual-token-box" hidden>
+              <label class="panel-label" for="input-manual-token">Bearer Token（JWT）</label>
+              <div class="inline-form">
+                <input id="input-manual-token" class="text-input" type="password" placeholder="粘贴 eyJ... 或 Bearer eyJ..." autocomplete="off" />
+                <button id="btn-toggle-token" class="ghost-btn" type="button">显示</button>
+              </div>
+              <div id="manual-token-hint" class="hint-text"></div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-row-between">
+              <span class="panel-label">常规选项</span>
+            </div>
+            <label class="checkbox-row">
+              <input id="chk-badge-enabled" type="checkbox" />
+              <span>在扩展图标角标显示可用模型数量</span>
+            </label>
+            <div class="inline-setting-row">
+              <label for="select-auto-refresh">后台定时自动刷新</label>
+              <select id="select-auto-refresh" class="sort-select">
+                <option value="0">仅打开弹窗时刷新</option>
+                <option value="1">每 1 分钟</option>
+                <option value="5">每 5 分钟</option>
+                <option value="15">每 15 分钟</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-label">从 cURL 一键导入（自动解析站点、时间窗口、模型与 Token）</div>
+            <textarea id="input-curl" class="curl-textarea" rows="4" placeholder="粘贴浏览器开发者工具 Copy as cURL 的命令..."></textarea>
+            <div id="curl-preview" class="hint-text"></div>
+            <div class="curl-actions">
+              <button id="btn-import-curl-models" class="ghost-btn" type="button">仅导入模型与窗口</button>
+              <button id="btn-import-curl-all" class="primary-btn is-sm" type="button">导入模型 + Token</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

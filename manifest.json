@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "AnyRouter 模型状态监控",
+  "short_name": "AnyRouter 状态",
+  "version": "1.0.0",
+  "description": "点击图标快速查看 AnyRouter 中转站自定义模型的实时可用率、延迟与速率趋势",
+  "permissions": [
+    "storage",
+    "cookies",
+    "alarms",
+    "notifications"
+  ],
+  "host_permissions": [
+    "https://anyrouter.top/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "AnyRouter 模型状态",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  }
+}
