@@ -31,6 +31,7 @@ import {
 let checkinInFlight = null;
 let linkageTimer = null;
 let linkageInFlight = null;
+let linkagePending = false;
 let lastLinkageMetricsAt = 0;
 
 function sanitizeConfig(raw) {
@@ -324,6 +325,7 @@ async function executeCheckinFlow(config, { isAuto = false } = {}) {
 
 async function runSiteLinkage() {
   if (linkageInFlight) {
+    linkagePending = true;
     return linkageInFlight;
   }
 
@@ -341,8 +343,10 @@ async function runSiteLinkage() {
     const nowMs = Date.now();
     let metricsResult = null;
     if (nowMs - lastLinkageMetricsAt >= 10_000) {
-      lastLinkageMetricsAt = nowMs;
       metricsResult = await runFetchMetrics(config);
+      if (metricsResult?.ok) {
+        lastLinkageMetricsAt = Date.now();
+      }
     }
 
     let checkinState = await getCheckinState(config.baseUrl);
@@ -389,6 +393,10 @@ async function runSiteLinkage() {
     broadcastDataUpdated(payload);
   })().finally(() => {
     linkageInFlight = null;
+    if (linkagePending) {
+      linkagePending = false;
+      scheduleSiteLinkage();
+    }
   });
 
   return linkageInFlight;

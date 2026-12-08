@@ -6,6 +6,7 @@ import {
   decodeJwtPayload,
   getLocalDateStr,
   getLocalMonthStr,
+  isCookieDomainMatchingBase,
   normalizeCheckinPayload,
   normalizeMetricsPayload,
 } from './status.js';
@@ -90,56 +91,140 @@ async function parseJsonSafe(response) {
   }
 }
 
-let silentVisitTask = null;
+const silentVisitByBase = new Map();
+const lastSilentPassAtByBase = new Map();
 
 export function isSilentVisitActive() {
-  return Boolean(silentVisitTask);
+  return silentVisitByBase.size > 0;
 }
 
-function openMinimizedAndClose(url, waitAfterLoadMs = 1500) {
-  if (silentVisitTask) return silentVisitTask;
+function passWafSilently(
+  baseUrl,
+  {
+    maxWaitMs = 15000,
+    cookieSettleMs = 400,
+    fallbackAfterFirstLoadMs = 4500,
+    fallbackAfterSecondLoadMs = 500,
+  } = {}
+) {
+  const existing = silentVisitByBase.get(baseUrl);
+  if (existing) return existing;
 
-  silentVisitTask = (async () => {
-    // 注意：state 为 'minimized' 时不能同时传 focused 参数，否则 Chrome API 会报错
-    const win = await chrome.windows.create({
-      url,
-      type: 'popup',
-      state: 'minimized',
+  const task = (async () => {
+    let winId = null;
+    let targetTabId = null;
+    let resolved = false;
+    let acwUpdated = false;
+    let completeCount = 0;
+    let maxTimer = null;
+    let finishTimer = null;
+    let resolveWait;
+
+    const waitPromise = new Promise((resolve) => {
+      resolveWait = resolve;
     });
 
-    const tabId = win.tabs?.[0]?.id;
-    const winId = win.id;
-    if (!winId) return;
-    if (!tabId) {
-      await chrome.windows.remove(winId).catch(() => {});
-      return;
-    }
+    const cleanup = () => {
+      clearTimeout(maxTimer);
+      clearTimeout(finishTimer);
+      chrome.cookies.onChanged.removeListener(onCookieChanged);
+      chrome.tabs.onUpdated.removeListener(onTabUpdated);
+      chrome.windows.onRemoved.removeListener(onWindowRemoved);
+    };
+
+    const finish = () => {
+      if (resolved) return;
+      resolved = true;
+      cleanup();
+      resolveWait();
+    };
+
+    const scheduleFinish = (delayMs) => {
+      if (resolved) return;
+      clearTimeout(finishTimer);
+      finishTimer = setTimeout(finish, delayMs);
+    };
+
+    const onCookieChanged = (changeInfo) => {
+      if (
+        changeInfo?.removed ||
+        changeInfo?.cookie?.name !== 'acw_sc__v2' ||
+        !changeInfo?.cookie?.value
+      ) {
+        return;
+      }
+      if (isCookieDomainMatchingBase(changeInfo.cookie.domain, baseUrl)) {
+        acwUpdated = true;
+        scheduleFinish(cookieSettleMs);
+      }
+    };
+
+    const onTabUpdated = (id, info) => {
+      if (resolved || acwUpdated) return;
+      if (targetTabId !== null && id === targetTabId && info?.status === 'complete') {
+        completeCount += 1;
+        if (completeCount === 1) {
+          scheduleFinish(fallbackAfterFirstLoadMs);
+        } else {
+          scheduleFinish(fallbackAfterSecondLoadMs);
+        }
+      }
+    };
+
+    const onWindowRemoved = (removedId) => {
+      if (winId !== null && removedId === winId) {
+        finish();
+      }
+    };
+
+    chrome.cookies.onChanged.addListener(onCookieChanged);
+    chrome.tabs.onUpdated.addListener(onTabUpdated);
+    chrome.windows.onRemoved.addListener(onWindowRemoved);
+    maxTimer = setTimeout(finish, maxWaitMs);
 
     try {
-      await new Promise((resolve) => {
-        const timeout = setTimeout(() => {
-          chrome.tabs.onUpdated.removeListener(onUpdated);
-          resolve();
-        }, 15000);
-
-        const onUpdated = (id, info) => {
-          if (id === tabId && info.status === 'complete') {
-            clearTimeout(timeout);
-            chrome.tabs.onUpdated.removeListener(onUpdated);
-            setTimeout(resolve, waitAfterLoadMs);
-          }
-        };
-
-        chrome.tabs.onUpdated.addListener(onUpdated);
+      // 注意：state 为 'minimized' 时不能同时传 focused 参数，否则 Chrome API 会报错
+      const win = await chrome.windows.create({
+        url: `${baseUrl}/pricing`,
+        type: 'popup',
+        state: 'minimized',
       });
+
+      winId = win?.id ?? null;
+      const tab = win?.tabs?.[0];
+      targetTabId = tab?.id ?? null;
+
+      if (!winId || !targetTabId) {
+        finish();
+        return;
+      }
+
+      if (!resolved && !acwUpdated && tab?.status === 'complete' && completeCount === 0) {
+        completeCount = 1;
+        scheduleFinish(fallbackAfterFirstLoadMs);
+      }
+
+      await waitPromise;
+      lastSilentPassAtByBase.set(baseUrl, Date.now());
     } finally {
-      await chrome.windows.remove(winId).catch(() => {});
+      cleanup();
+      if (winId !== null) {
+        await chrome.windows.remove(winId).catch(() => {});
+      }
     }
   })().finally(() => {
-    silentVisitTask = null;
+    silentVisitByBase.delete(baseUrl);
   });
 
-  return silentVisitTask;
+  silentVisitByBase.set(baseUrl, task);
+  return task;
+}
+
+async function retryAfterSilentWafPass(baseUrl, reqStartAt) {
+  if ((lastSilentPassAtByBase.get(baseUrl) || 0) >= reqStartAt) {
+    return;
+  }
+  await passWafSilently(baseUrl);
 }
 
 async function doRefreshSequence(baseUrl) {
@@ -167,6 +252,7 @@ async function doRefreshSequence(baseUrl) {
       headers['X-Auth-Session'] = expectedSid;
     }
 
+    const reqStartAt = Date.now();
     let response;
     try {
       response = await fetch(`${baseUrl}/api/user/auth/refresh`, {
@@ -183,7 +269,7 @@ async function doRefreshSequence(baseUrl) {
     if (!parsed.isJson) {
       if (allowSilentVisitRetry) {
         allowSilentVisitRetry = false;
-        await openMinimizedAndClose(`${baseUrl}/pricing`);
+        await retryAfterSilentWafPass(baseUrl, reqStartAt);
         continue;
       }
       throw new ApiError(
@@ -281,8 +367,11 @@ async function authorizedRequestJson(
   { method = 'GET', allowSuccessFalse = false } = {}
 ) {
   let token = await resolveAccessToken(config, { forceRefresh: false });
+  let allowSilentVisitRetry = true;
+  let allowAuthRetry = true;
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  while (true) {
+    const reqStartAt = Date.now();
     let response;
     try {
       response = await fetch(`${config.baseUrl}${pathWithQuery}`, {
@@ -302,6 +391,11 @@ async function authorizedRequestJson(
 
     const parsed = await parseJsonSafe(response);
     if (!parsed.isJson) {
+      if (allowSilentVisitRetry) {
+        allowSilentVisitRetry = false;
+        await retryAfterSilentWafPass(config.baseUrl, reqStartAt);
+        continue;
+      }
       throw new ApiError(
         'WAF_CHALLENGE',
         '站点返回了安全校验页，请先在浏览器打开中转站完成验证后重试',
@@ -311,7 +405,8 @@ async function authorizedRequestJson(
 
     const json = parsed.data || {};
     if (response.status === 401) {
-      if (config.authMode === 'auto' && attempt === 0) {
+      if (config.authMode === 'auto' && allowAuthRetry) {
+        allowAuthRetry = false;
         await clearSessionAuth();
         token = await refreshAccessToken(config.baseUrl, { force: true });
         continue;
