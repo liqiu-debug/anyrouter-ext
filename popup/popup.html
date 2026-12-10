@@ -14,7 +14,8 @@
           <img src="../icons/icon32.png" alt="Logo" class="brand-logo" />
           <div class="brand-text">
             <div class="brand-title-row">
-              <span class="brand-title">AnyRouter 状态</span>
+              <span id="brand-title" class="brand-title">AnyRouter 状态</span>
+              <span id="incognito-badge" class="incognito-badge" hidden>无痕</span>
               <span id="conn-dot" class="conn-dot" title="连接状态"></span>
             </div>
             <div id="last-updated-text" class="brand-sub">准备就绪</div>
@@ -63,18 +64,20 @@
         </div>
       </header>
 
+      <!-- Site Switcher -->
+      <nav class="site-switcher-bar" aria-label="站点切换">
+        <button id="btn-site-anyrouter" class="site-tab is-active" type="button" data-site="anyrouter">
+          <span id="site-dot-anyrouter" class="site-tab-dot is-pending"></span>
+          <span>AnyRouter</span>
+        </button>
+        <button id="btn-site-agentrouter" class="site-tab" type="button" data-site="agentrouter">
+          <span id="site-dot-agentrouter" class="site-tab-dot is-pending"></span>
+          <span>AgentRouter</span>
+        </button>
+      </nav>
+
       <!-- View 1: Monitor -->
       <main id="view-monitor" class="view">
-        <section class="controls-strip">
-          <div id="hours-segmented" class="segmented" role="group" aria-label="统计时间窗口">
-            <button class="seg-btn" type="button" data-hours="1">1h</button>
-            <button class="seg-btn" type="button" data-hours="6">6h</button>
-            <button class="seg-btn" type="button" data-hours="12">12h</button>
-            <button class="seg-btn is-active" type="button" data-hours="24">24h</button>
-          </div>
-          <div class="site-host-pill" id="site-host-pill" title="当前中转站">anyrouter.top</div>
-        </section>
-
         <section class="checkin-strip" aria-label="每日签到状态">
           <div class="checkin-strip-info" id="checkin-strip-open" role="button" tabindex="0">
             <span id="checkin-strip-dot" class="checkin-strip-dot is-pending"></span>
@@ -87,56 +90,114 @@
           </div>
         </section>
 
-        <section class="summary-grid" aria-label="概览指标">
-          <div class="summary-card">
-            <div class="summary-label">已选模型分布</div>
-            <div class="summary-pills" id="summary-distribution">
-              <span class="pill is-healthy">正常 0</span>
-              <span class="pill is-degraded">波动 0</span>
-              <span class="pill is-down">异常 0</span>
+        <div id="anyrouter-monitor-body" class="site-body">
+          <section class="controls-strip">
+            <div id="hours-segmented" class="segmented" role="group" aria-label="统计时间窗口">
+              <button class="seg-btn" type="button" data-hours="1">1h</button>
+              <button class="seg-btn" type="button" data-hours="6">6h</button>
+              <button class="seg-btn" type="button" data-hours="12">12h</button>
+              <button class="seg-btn is-active" type="button" data-hours="24">24h</button>
+            </div>
+            <div class="site-host-pill" id="site-host-pill" title="当前中转站">anyrouter.top</div>
+          </section>
+
+          <section class="summary-grid" aria-label="概览指标">
+            <div class="summary-card">
+              <div class="summary-label">已选模型分布</div>
+              <div class="summary-pills" id="summary-distribution">
+                <span class="pill is-healthy">正常 0</span>
+                <span class="pill is-degraded">波动 0</span>
+                <span class="pill is-down">异常 0</span>
+              </div>
+            </div>
+            <div class="summary-card">
+              <div class="summary-label">全站成功率</div>
+              <div class="summary-value" id="summary-rate">--</div>
+            </div>
+            <div class="summary-card">
+              <div class="summary-label">延迟 / 速率</div>
+              <div class="summary-value is-sub" id="summary-perf">-- / --</div>
+            </div>
+          </section>
+
+          <section class="toolbar">
+            <div class="search-wrap">
+              <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <input id="monitor-search" class="search-input" type="search" placeholder="搜索模型名..." autocomplete="off" />
+            </div>
+            <div class="filter-pills" id="filter-pills" role="group" aria-label="状态过滤">
+              <button class="chip-btn is-active" type="button" data-filter="all">全部</button>
+              <button class="chip-btn" type="button" data-filter="available">可用</button>
+              <button class="chip-btn" type="button" data-filter="issue">异常</button>
+            </div>
+            <select id="sort-select" class="sort-select" title="排序方式">
+              <option value="custom">自定义顺序</option>
+              <option value="rate_desc">成功率高→低</option>
+              <option value="rate_asc">成功率低→高</option>
+              <option value="latency_asc">延迟低→高</option>
+              <option value="name_asc">名称 A→Z</option>
+            </select>
+          </section>
+
+          <section id="error-banner" class="error-banner" hidden>
+            <div class="error-body">
+              <div id="error-title" class="error-title"></div>
+              <div id="error-desc" class="error-desc"></div>
+            </div>
+            <div id="error-actions" class="error-actions"></div>
+          </section>
+
+          <section id="model-list" class="model-list" aria-live="polite"></section>
+        </div>
+
+        <div id="agentrouter-home-panel" class="site-body ar-home-panel" hidden>
+          <section class="controls-strip">
+            <div id="ar-user-pill" class="ar-user-pill">未同步账号</div>
+            <div class="site-host-pill" id="ar-host-pill" title="当前中转站">agentrouter.org</div>
+          </section>
+
+          <section class="ar-summary-grid" aria-label="AgentRouter 余额概览">
+            <div class="summary-card">
+              <div class="summary-label">当前余额</div>
+              <div class="summary-value" id="ar-summary-quota">--</div>
+            </div>
+            <div class="summary-card">
+              <div class="summary-label">累计已用</div>
+              <div class="summary-value" id="ar-summary-used">--</div>
+            </div>
+            <div class="summary-card">
+              <div class="summary-label">今日状态</div>
+              <div class="summary-value is-sub" id="ar-summary-today">待触发</div>
+            </div>
+          </section>
+
+          <section id="ar-error-banner" class="error-banner" hidden>
+            <div class="error-body">
+              <div id="ar-error-title" class="error-title"></div>
+              <div id="ar-error-desc" class="error-desc"></div>
+            </div>
+            <div id="ar-error-actions" class="error-actions"></div>
+          </section>
+
+          <div class="ar-scroll-body">
+            <div class="panel-card coming-soon-card">
+              <div class="panel-row-between">
+                <span class="panel-label">模型状态监控</span>
+                <span class="status-badge is-nodata">待开发</span>
+              </div>
+              <div class="coming-soon-desc">
+                AgentRouter 的 <code>/api/user/model-status</code> 接口适配待开发，当前已支持每日自动签到与账户余额查看。
+              </div>
+              <div class="coming-soon-actions">
+                <button id="btn-ar-open-pricing" class="ghost-btn is-sm" type="button">打开站内定价页</button>
+                <button id="btn-ar-open-console" class="ghost-btn is-sm" type="button">打开控制台</button>
+              </div>
             </div>
           </div>
-          <div class="summary-card">
-            <div class="summary-label">全站成功率</div>
-            <div class="summary-value" id="summary-rate">--</div>
-          </div>
-          <div class="summary-card">
-            <div class="summary-label">延迟 / 速率</div>
-            <div class="summary-value is-sub" id="summary-perf">-- / --</div>
-          </div>
-        </section>
-
-        <section class="toolbar">
-          <div class="search-wrap">
-            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <circle cx="11" cy="11" r="8" />
-              <line x1="21" y1="21" x2="16.65" y2="16.65" />
-            </svg>
-            <input id="monitor-search" class="search-input" type="search" placeholder="搜索模型名..." autocomplete="off" />
-          </div>
-          <div class="filter-pills" id="filter-pills" role="group" aria-label="状态过滤">
-            <button class="chip-btn is-active" type="button" data-filter="all">全部</button>
-            <button class="chip-btn" type="button" data-filter="available">可用</button>
-            <button class="chip-btn" type="button" data-filter="issue">异常</button>
-          </div>
-          <select id="sort-select" class="sort-select" title="排序方式">
-            <option value="custom">自定义顺序</option>
-            <option value="rate_desc">成功率高→低</option>
-            <option value="rate_asc">成功率低→高</option>
-            <option value="latency_asc">延迟低→高</option>
-            <option value="name_asc">名称 A→Z</option>
-          </select>
-        </section>
-
-        <section id="error-banner" class="error-banner" hidden>
-          <div class="error-body">
-            <div id="error-title" class="error-title"></div>
-            <div id="error-desc" class="error-desc"></div>
-          </div>
-          <div id="error-actions" class="error-actions"></div>
-        </section>
-
-        <section id="model-list" class="model-list" aria-live="polite"></section>
+        </div>
       </main>
 
       <!-- View 2: Check-in -->
@@ -148,7 +209,7 @@
             </svg>
             <span>返回</span>
           </button>
-          <div class="subview-title">每日签到</div>
+          <div id="checkin-subview-title" class="subview-title">每日签到</div>
           <button id="btn-refresh-checkin" class="ghost-btn" type="button">刷新状态</button>
         </div>
 
@@ -178,15 +239,15 @@
 
             <div class="checkin-stats-grid">
               <div class="checkin-stat-box">
-                <span class="metric-label">本月签到</span>
+                <span id="checkin-stat-label-1" class="metric-label">本月签到</span>
                 <span id="checkin-stat-month" class="metric-val">--</span>
               </div>
               <div class="checkin-stat-box">
-                <span class="metric-label">累计签到</span>
+                <span id="checkin-stat-label-2" class="metric-label">累计签到</span>
                 <span id="checkin-stat-total" class="metric-val">--</span>
               </div>
               <div class="checkin-stat-box">
-                <span class="metric-label">累计奖励</span>
+                <span id="checkin-stat-label-3" class="metric-label">累计奖励</span>
                 <span id="checkin-stat-quota" class="metric-val">--</span>
               </div>
             </div>
@@ -196,7 +257,7 @@
             <div class="panel-label">站点访问联动</div>
             <label class="checkbox-row">
               <input id="chk-auto-checkin-visit" type="checkbox" />
-              <span>打开/访问中转站完成验证时自动补签今日签到</span>
+              <span id="chk-auto-checkin-label">打开弹窗、访问站点或定时刷新时自动完成今日签到</span>
             </label>
             <label class="checkbox-row">
               <input id="chk-checkin-notify" type="checkbox" />
@@ -275,75 +336,134 @@
         </div>
 
         <div class="subview-scroll">
-          <div class="panel-card">
-            <label class="panel-label" for="input-base-url">中转站地址</label>
-            <input id="input-base-url" class="text-input" type="url" placeholder="https://anyrouter.top" />
-            <div class="hint-text">修改为其他站点域名时，保存时将请求浏览器授权访问该域名。</div>
-          </div>
-
-          <div class="panel-card">
-            <div class="panel-label">鉴权模式</div>
-            <div class="radio-group">
-              <label class="radio-row">
-                <input type="radio" name="auth-mode" value="auto" id="radio-auth-auto" />
-                <div>
-                  <div class="radio-title">自动复用浏览器登录态（推荐）</div>
-                  <div class="radio-desc">自动读取站点 Cookie 并续期短期 Access Token，无需反复手动粘贴。</div>
-                </div>
-              </label>
-              <label class="radio-row">
-                <input type="radio" name="auth-mode" value="manual" id="radio-auth-manual" />
-                <div>
-                  <div class="radio-title">手动 Bearer Token</div>
-                  <div class="radio-desc">使用固定或从抓包/cURL 中提取的 Authorization Token。</div>
-                </div>
-              </label>
+          <div id="settings-anyrouter-body" class="settings-site-body">
+            <div class="panel-card">
+              <label class="panel-label" for="input-base-url">中转站地址</label>
+              <input id="input-base-url" class="text-input" type="url" placeholder="https://anyrouter.top" />
+              <div class="hint-text">修改为其他站点域名时，保存时将请求浏览器授权访问该域名。</div>
             </div>
 
-            <div id="auto-auth-panel" class="auth-diag-box">
-              <div id="auth-diag-lines" class="auth-diag-lines"></div>
-              <div class="auth-diag-actions">
-                <button id="btn-refresh-auth" class="ghost-btn" type="button">立即刷新登录态</button>
-                <button id="btn-open-login" class="ghost-btn" type="button">打开登录页</button>
+            <div class="panel-card">
+              <div class="panel-label">鉴权模式</div>
+              <div class="radio-group">
+                <label class="radio-row">
+                  <input type="radio" name="auth-mode" value="auto" id="radio-auth-auto" />
+                  <div>
+                    <div class="radio-title">自动复用浏览器登录态（推荐）</div>
+                    <div class="radio-desc">自动读取站点 Cookie 并续期短期 Access Token，无需反复手动粘贴。</div>
+                  </div>
+                </label>
+                <label class="radio-row">
+                  <input type="radio" name="auth-mode" value="manual" id="radio-auth-manual" />
+                  <div>
+                    <div class="radio-title">手动 Bearer Token</div>
+                    <div class="radio-desc">使用固定或从抓包/cURL 中提取的 Authorization Token。</div>
+                  </div>
+                </label>
+              </div>
+
+              <div id="auto-auth-panel" class="auth-diag-box">
+                <div id="auth-diag-lines" class="auth-diag-lines"></div>
+                <div class="auth-diag-actions">
+                  <button id="btn-refresh-auth" class="ghost-btn" type="button">立即刷新登录态</button>
+                  <button id="btn-open-login" class="ghost-btn" type="button">打开登录页</button>
+                </div>
+              </div>
+
+              <div id="manual-token-panel" class="manual-token-box" hidden>
+                <label class="panel-label" for="input-manual-token">Bearer Token（JWT）</label>
+                <div class="inline-form">
+                  <input id="input-manual-token" class="text-input" type="password" placeholder="粘贴 eyJ... 或 Bearer eyJ..." autocomplete="off" />
+                  <button id="btn-toggle-token" class="ghost-btn" type="button">显示</button>
+                </div>
+                <div id="manual-token-hint" class="hint-text"></div>
               </div>
             </div>
 
-            <div id="manual-token-panel" class="manual-token-box" hidden>
-              <label class="panel-label" for="input-manual-token">Bearer Token（JWT）</label>
-              <div class="inline-form">
-                <input id="input-manual-token" class="text-input" type="password" placeholder="粘贴 eyJ... 或 Bearer eyJ..." autocomplete="off" />
-                <button id="btn-toggle-token" class="ghost-btn" type="button">显示</button>
+            <div class="panel-card">
+              <div class="panel-row-between">
+                <span class="panel-label">常规选项</span>
               </div>
-              <div id="manual-token-hint" class="hint-text"></div>
+              <label class="checkbox-row">
+                <input id="chk-badge-enabled" type="checkbox" />
+                <span>在扩展图标角标显示可用模型数量</span>
+              </label>
+              <div class="inline-setting-row">
+                <label for="select-auto-refresh">后台定时自动刷新</label>
+                <select id="select-auto-refresh" class="sort-select">
+                  <option value="0">仅打开弹窗时刷新</option>
+                  <option value="1">每 1 分钟</option>
+                  <option value="5">每 5 分钟</option>
+                  <option value="15">每 15 分钟</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-label">从 cURL 一键导入（自动解析站点、时间窗口、模型与 Token）</div>
+              <textarea id="input-curl" class="curl-textarea" rows="4" placeholder="粘贴浏览器开发者工具 Copy as cURL 的命令..."></textarea>
+              <div id="curl-preview" class="hint-text"></div>
+              <div class="curl-actions">
+                <button id="btn-import-curl-models" class="ghost-btn" type="button">仅导入模型与窗口</button>
+                <button id="btn-import-curl-all" class="primary-btn is-sm" type="button">导入模型 + Token</button>
+              </div>
             </div>
           </div>
 
-          <div class="panel-card">
-            <div class="panel-row-between">
-              <span class="panel-label">常规选项</span>
+          <div id="settings-agentrouter-body" class="settings-site-body" hidden>
+            <div class="panel-card">
+              <label class="panel-label" for="input-ar-base-url">AgentRouter 站点地址</label>
+              <input id="input-ar-base-url" class="text-input" type="url" placeholder="https://agentrouter.org" />
+              <div class="hint-text">修改为其他站点域名时，保存时将请求浏览器授权访问该域名。</div>
             </div>
-            <label class="checkbox-row">
-              <input id="chk-badge-enabled" type="checkbox" />
-              <span>在扩展图标角标显示可用模型数量</span>
-            </label>
-            <div class="inline-setting-row">
-              <label for="select-auto-refresh">后台定时自动刷新</label>
-              <select id="select-auto-refresh" class="sort-select">
-                <option value="0">仅打开弹窗时刷新</option>
-                <option value="1">每 1 分钟</option>
-                <option value="5">每 5 分钟</option>
-                <option value="15">每 15 分钟</option>
-              </select>
-            </div>
-          </div>
 
-          <div class="panel-card">
-            <div class="panel-label">从 cURL 一键导入（自动解析站点、时间窗口、模型与 Token）</div>
-            <textarea id="input-curl" class="curl-textarea" rows="4" placeholder="粘贴浏览器开发者工具 Copy as cURL 的命令..."></textarea>
-            <div id="curl-preview" class="hint-text"></div>
-            <div class="curl-actions">
-              <button id="btn-import-curl-models" class="ghost-btn" type="button">仅导入模型与窗口</button>
-              <button id="btn-import-curl-all" class="primary-btn is-sm" type="button">导入模型 + Token</button>
+            <div class="panel-card">
+              <div class="panel-label">鉴权模式</div>
+              <div class="radio-group">
+                <label class="radio-row">
+                  <input type="radio" name="ar-auth-mode" value="auto" id="radio-ar-auth-auto" />
+                  <div>
+                    <div class="radio-title">自动复用浏览器登录态（推荐）</div>
+                    <div class="radio-desc">自动复用浏览器 session Cookie，并在访问 agentrouter.org 时自动同步 New-Api-User ID。</div>
+                  </div>
+                </label>
+                <label class="radio-row">
+                  <input type="radio" name="ar-auth-mode" value="token" id="radio-ar-auth-token" />
+                  <div>
+                    <div class="radio-title">手动 Access Token</div>
+                    <div class="radio-desc">使用站点个人设置页生成的系统访问令牌（Bearer Token）。</div>
+                  </div>
+                </label>
+              </div>
+
+              <div id="ar-auto-auth-panel" class="auth-diag-box">
+                <div id="ar-auth-diag-lines" class="auth-diag-lines"></div>
+                <div class="inline-setting-row">
+                  <label for="input-ar-api-user">New-Api-User (ID)</label>
+                  <input id="input-ar-api-user" class="text-input is-sm ar-id-input" type="text" placeholder="访问站点自动同步或手动填数字ID" autocomplete="off" />
+                </div>
+                <div class="auth-diag-actions">
+                  <button id="btn-ar-open-login" class="ghost-btn" type="button">打开登录页</button>
+                  <button id="btn-ar-sync-now" class="ghost-btn" type="button">立即测试同步</button>
+                </div>
+              </div>
+
+              <div id="ar-token-panel" class="manual-token-box" hidden>
+                <label class="panel-label" for="input-ar-token">Access Token</label>
+                <div class="inline-form">
+                  <input id="input-ar-token" class="text-input" type="password" placeholder="粘贴系统访问令牌..." autocomplete="off" />
+                  <button id="btn-ar-toggle-token" class="ghost-btn" type="button">显示</button>
+                </div>
+                <div class="hint-text">Token 鉴权模式会通过 Authorization: Bearer 调用 /api/user/self。</div>
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-label">签到选项</div>
+              <label class="checkbox-row">
+                <input id="chk-ar-auto-checkin" type="checkbox" />
+                <span>打开弹窗或访问 AgentRouter 时自动触发今日签到</span>
+              </label>
             </div>
           </div>
         </div>

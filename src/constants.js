@@ -1,6 +1,12 @@
 /** Shared extension constants and default configuration. */
 
+export const SITE_IDS = {
+  ANYROUTER: 'anyrouter',
+  AGENTROUTER: 'agentrouter',
+};
+
 export const DEFAULT_BASE_URL = 'https://anyrouter.top';
+export const DEFAULT_AGENTROUTER_BASE_URL = 'https://agentrouter.org';
 
 export const DEFAULT_MODELS = [
   'gpt-6.1-sol',
@@ -29,6 +35,7 @@ export const HOURS_OPTIONS = [1, 6, 12, 24];
 export const DEFAULT_QUOTA_PER_UNIT = 500000;
 
 export const DEFAULT_CONFIG = {
+  activeSite: SITE_IDS.ANYROUTER, // 'anyrouter' | 'agentrouter'
   baseUrl: DEFAULT_BASE_URL,
   selectedModels: [...DEFAULT_MODELS],
   hours: 24,
@@ -41,6 +48,11 @@ export const DEFAULT_CONFIG = {
   filterBy: 'all', // 'all' | 'available' | 'issue'
   autoCheckinOnVisit: true,
   checkinNotifyEnabled: true,
+  agentrouterBaseUrl: DEFAULT_AGENTROUTER_BASE_URL,
+  agentrouterAuthMode: 'auto', // 'auto' | 'token'
+  agentrouterApiUser: '',
+  agentrouterAccessToken: '',
+  agentrouterAutoCheckin: true,
 };
 
 export const STORAGE_KEYS = {
@@ -48,6 +60,7 @@ export const STORAGE_KEYS = {
   CACHE: 'anyrouter_metrics_cache_v1',
   SESSION_AUTH: 'anyrouter_session_auth_v1',
   CHECKIN_STATE: 'anyrouter_checkin_state_v1',
+  AGENTROUTER_STATE: 'agentrouter_state_v1',
 };
 
 export const ALARM_NAME = 'anyrouter_auto_refresh';

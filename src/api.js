@@ -2,6 +2,11 @@
 
 import { DEFAULT_QUOTA_PER_UNIT, STORAGE_KEYS } from './constants.js';
 import {
+  getContextCookieStoreId,
+  getScopedStorageKey,
+  resolveIncognitoContext,
+} from './incognito.js';
+import {
   cleanBearerToken,
   decodeJwtPayload,
   getLocalDateStr,
@@ -29,8 +34,9 @@ function sleep(ms) {
 
 async function getSessionAuth(baseUrl) {
   try {
-    const res = await chrome.storage.session.get(STORAGE_KEYS.SESSION_AUTH);
-    const auth = res?.[STORAGE_KEYS.SESSION_AUTH];
+    const key = await getScopedStorageKey(STORAGE_KEYS.SESSION_AUTH);
+    const res = await chrome.storage.session.get(key);
+    const auth = res?.[key];
     if (!auth || auth.baseUrl !== baseUrl) {
       return null;
     }
@@ -42,8 +48,9 @@ async function getSessionAuth(baseUrl) {
 
 async function setSessionAuth(auth) {
   try {
+    const key = await getScopedStorageKey(STORAGE_KEYS.SESSION_AUTH);
     await chrome.storage.session.set({
-      [STORAGE_KEYS.SESSION_AUTH]: auth,
+      [key]: auth,
     });
   } catch {
     // ignore storage.session failure
@@ -52,7 +59,8 @@ async function setSessionAuth(auth) {
 
 export async function clearSessionAuth() {
   try {
-    await chrome.storage.session.remove(STORAGE_KEYS.SESSION_AUTH);
+    const key = await getScopedStorageKey(STORAGE_KEYS.SESSION_AUTH);
+    await chrome.storage.session.remove(key);
   } catch {
     // ignore
   }
@@ -60,7 +68,9 @@ export async function clearSessionAuth() {
 
 async function getCookieValue(url, name) {
   try {
-    const cookie = await chrome.cookies.get({ url, name });
+    const storeId = await getContextCookieStoreId();
+    const details = storeId ? { url, name, storeId } : { url, name };
+    const cookie = await chrome.cookies.get(details);
     return cookie ? cookie.value : null;
   } catch {
     return null;
@@ -111,6 +121,10 @@ function passWafSilently(
   if (existing) return existing;
 
   const task = (async () => {
+    const [isIncog, expectedStoreId] = await Promise.all([
+      resolveIncognitoContext(),
+      getContextCookieStoreId(),
+    ]);
     let winId = null;
     let targetTabId = null;
     let resolved = false;
@@ -153,6 +167,9 @@ function passWafSilently(
       ) {
         return;
       }
+      if (expectedStoreId && changeInfo?.cookie?.storeId && changeInfo.cookie.storeId !== expectedStoreId) {
+        return;
+      }
       if (isCookieDomainMatchingBase(changeInfo.cookie.domain, baseUrl)) {
         acwUpdated = true;
         scheduleFinish(cookieSettleMs);
@@ -184,11 +201,15 @@ function passWafSilently(
 
     try {
       // 注意：state 为 'minimized' 时不能同时传 focused 参数，否则 Chrome API 会报错
-      const win = await chrome.windows.create({
+      const createOpts = {
         url: `${baseUrl}/pricing`,
         type: 'popup',
         state: 'minimized',
-      });
+      };
+      if (isIncog) {
+        createOpts.incognito = true;
+      }
+      const win = await chrome.windows.create(createOpts);
 
       winId = win?.id ?? null;
       const tab = win?.tabs?.[0];
@@ -332,6 +353,16 @@ async function doRefreshSequence(baseUrl) {
 }
 
 export async function refreshAccessToken(baseUrl, { force = false } = {}) {
+  const { hasRefresh } = await hasRefreshCookie(baseUrl);
+  if (!hasRefresh) {
+    await clearSessionAuth();
+    throw new ApiError(
+      'NOT_LOGGED_IN',
+      '未检测到中转站登录态，请先在浏览器打开并登录中转站后重试',
+      401
+    );
+  }
+
   const nowSec = Math.floor(Date.now() / 1000);
   if (!force) {
     const cached = await getSessionAuth(baseUrl);

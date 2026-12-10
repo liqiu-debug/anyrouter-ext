@@ -1,6 +1,12 @@
 /** Popup UI controller: strictly CSP-compliant (no inline handlers), fast cache-first render + check-in. */
 
-import { DEFAULT_BASE_URL, DEFAULT_MODELS, HOURS_OPTIONS } from '../src/constants.js';
+import {
+  DEFAULT_AGENTROUTER_BASE_URL,
+  DEFAULT_BASE_URL,
+  DEFAULT_MODELS,
+  HOURS_OPTIONS,
+  SITE_IDS,
+} from '../src/constants.js';
 import {
   STATUS_META,
   classifyStatus,
@@ -30,9 +36,14 @@ const state = {
   checkinLoading: false,
   checkinSubmitting: false,
   checkinError: null,
+  agentrouterState: null,
+  agentrouterAuthStatus: null,
+  arLoading: false,
+  arError: null,
   loading: false,
   error: null,
   activeView: 'monitor', // 'monitor' | 'checkin' | 'models' | 'settings'
+  isIncognito: false,
   monitorQuery: '',
   catalogQuery: '',
   modelsSnapshotBeforeEdit: null,
@@ -47,7 +58,11 @@ function $(id) {
 
 function sendBgMessage(message) {
   return new Promise((resolve) => {
-    chrome.runtime.sendMessage(message, (response) => {
+    const payload = {
+      ...message,
+      __incognito: Boolean(chrome.extension?.inIncognitoContext),
+    };
+    chrome.runtime.sendMessage(payload, (response) => {
       if (chrome.runtime.lastError) {
         resolve({
           ok: false,
@@ -88,26 +103,68 @@ function setView(viewName) {
   }
 }
 
+function isAgentRouterActive() {
+  return state.config?.activeSite === SITE_IDS.AGENTROUTER;
+}
+
+function getAgentRouterBaseUrl() {
+  return state.config?.agentrouterBaseUrl || DEFAULT_AGENTROUTER_BASE_URL;
+}
+
+function isAnyRouterCheckedToday(today = getLocalDateStr()) {
+  const status = state.checkinState?.lastStatus;
+  return Boolean(
+    (status?.todayDate === today && status?.checkedInToday) ||
+      state.checkinState?.lastSuccessDate === today
+  );
+}
+
+function isAgentRouterCheckedToday(today = getLocalDateStr()) {
+  return state.agentrouterState?.lastSuccessDate === today;
+}
+
 async function saveConfigPatch(patch) {
   const res = await sendBgMessage({ type: 'SAVE_CONFIG', config: patch });
   if (res.ok && res.config) {
     state.config = res.config;
     state.authStatus = res.authStatus || state.authStatus;
     if (res.checkinState !== undefined) state.checkinState = res.checkinState;
+    if (res.agentrouterState !== undefined) state.agentrouterState = res.agentrouterState;
+    if (res.agentrouterAuthStatus !== undefined) {
+      state.agentrouterAuthStatus = res.agentrouterAuthStatus;
+    }
   }
   return res;
 }
 
+function updateSiteSwitcherUI() {
+  const isAr = isAgentRouterActive();
+  const today = getLocalDateStr();
+  const anyDone = isAnyRouterCheckedToday(today);
+  const arDone = isAgentRouterCheckedToday(today);
+
+  el.btnSiteAnyrouter.classList.toggle('is-active', !isAr);
+  el.btnSiteAgentrouter.classList.toggle('is-active', isAr);
+  el.siteDotAnyrouter.classList.toggle('is-done', anyDone);
+  el.siteDotAnyrouter.classList.toggle('is-pending', !anyDone);
+  el.siteDotAgentrouter.classList.toggle('is-done', arDone);
+  el.siteDotAgentrouter.classList.toggle('is-pending', !arDone);
+
+  el.brandTitle.textContent = isAr ? 'AgentRouter 助手' : 'AnyRouter 状态';
+  el.incognitoBadge.hidden = !state.isIncognito;
+  el.btnOpenModels.hidden = isAr;
+  el.btnOpenSite.title = isAr ? '打开 AgentRouter 控制台' : '打开中转站定价页';
+}
+
 function updateHeaderStatus() {
+  updateSiteSwitcherUI();
+
+  const isAr = isAgentRouterActive();
   const count = state.config?.selectedModels?.length || 0;
   el.selectedCountBadge.textContent = String(count);
 
   const today = getLocalDateStr();
-  const status = state.checkinState?.lastStatus;
-  const checkedToday = Boolean(
-    (status?.todayDate === today && status?.checkedInToday) ||
-      state.checkinState?.lastSuccessDate === today
-  );
+  const checkedToday = isAr ? isAgentRouterCheckedToday(today) : isAnyRouterCheckedToday(today);
   el.checkinNavDot.classList.toggle('is-done', checkedToday);
   el.checkinNavDot.classList.toggle('is-pending', !checkedToday);
 
@@ -120,6 +177,28 @@ function updateHeaderStatus() {
   }
 
   el.connDot.classList.remove('is-ok', 'is-loading', 'is-error');
+  if (isAr) {
+    const lastAt = state.agentrouterState?.lastCheckedAt;
+    if (state.arLoading) {
+      el.connDot.classList.add('is-loading');
+      el.btnRefresh.classList.add('is-spinning');
+      el.lastUpdatedText.textContent = '正在同步 AgentRouter...';
+    } else {
+      el.btnRefresh.classList.remove('is-spinning');
+      if (state.arError) {
+        el.connDot.classList.add('is-error');
+        const prefix = lastAt ? `上次同步 ${formatRelativeTime(lastAt)} · ` : '';
+        el.lastUpdatedText.textContent = `${prefix}本次同步失败`;
+      } else if (lastAt) {
+        el.connDot.classList.add('is-ok');
+        el.lastUpdatedText.textContent = `同步于 ${formatRelativeTime(lastAt)}`;
+      } else {
+        el.lastUpdatedText.textContent = '尚未同步';
+      }
+    }
+    return;
+  }
+
   if (state.loading) {
     el.connDot.classList.add('is-loading');
     el.btnRefresh.classList.add('is-spinning');
@@ -141,12 +220,46 @@ function updateHeaderStatus() {
 
 function renderCheckinStrip() {
   const today = getLocalDateStr();
+  if (isAgentRouterActive()) {
+    const arState = state.agentrouterState;
+    const unit = arState?.quotaPerUnit || arState?.user?.quotaPerUnit;
+    const checkedToday = isAgentRouterCheckedToday(today);
+    const reward = Number(arState?.todayRewardQuota) || 0;
+    const bal = arState?.user ? formatQuotaUsd(arState.user.quota, unit) : '';
+
+    el.checkinStripDot.classList.toggle('is-done', checkedToday);
+    el.checkinStripDot.classList.toggle('is-pending', !checkedToday);
+
+    if (state.checkinSubmitting) {
+      el.checkinStripText.textContent = '正在同步 AgentRouter 签到...';
+    } else if (checkedToday) {
+      const rewardPart = reward > 0 ? ` (+${formatQuotaUsd(reward, unit)})` : '';
+      const balPart = bal ? ` · 余额 ${bal}` : '';
+      el.checkinStripText.textContent = `今日已签到${rewardPart}${balPart}`;
+    } else if (state.arLoading && !arState?.user) {
+      el.checkinStripText.textContent = '正在同步 AgentRouter 状态...';
+    } else if (state.arError && !arState?.user) {
+      el.checkinStripText.textContent = '未获取 AgentRouter 状态';
+    } else {
+      el.checkinStripText.textContent = '今日尚未触发签到';
+    }
+
+    if (state.config?.agentrouterAutoCheckin !== false) {
+      el.checkinAutoTag.hidden = false;
+      el.checkinAutoTag.textContent = '自动签到';
+    } else {
+      el.checkinAutoTag.hidden = true;
+    }
+
+    el.btnQuickCheckin.hidden = checkedToday;
+    el.btnQuickCheckin.disabled = state.checkinSubmitting;
+    el.btnQuickCheckin.textContent = state.checkinSubmitting ? '签到中...' : '立即签到';
+    return;
+  }
+
   const status = state.checkinState?.lastStatus;
   const unit = state.checkinState?.quotaPerUnit || status?.quotaPerUnit;
-  const checkedToday = Boolean(
-    (status?.todayDate === today && status?.checkedInToday) ||
-      state.checkinState?.lastSuccessDate === today
-  );
+  const checkedToday = isAnyRouterCheckedToday(today);
 
   el.checkinStripDot.classList.toggle('is-done', checkedToday);
   el.checkinStripDot.classList.toggle('is-pending', !checkedToday);
@@ -169,7 +282,7 @@ function renderCheckinStrip() {
 
   if (state.config?.autoCheckinOnVisit) {
     el.checkinAutoTag.hidden = false;
-    el.checkinAutoTag.textContent = '访问联动';
+    el.checkinAutoTag.textContent = '自动签到';
   } else {
     el.checkinAutoTag.hidden = true;
   }
@@ -456,9 +569,100 @@ function createModelCard(item, hours) {
   return card;
 }
 
+function renderAgentRouterErrorBanner() {
+  if (!state.arError) {
+    el.arErrorBanner.hidden = true;
+    return;
+  }
+  el.arErrorBanner.hidden = false;
+  const { errorCode, message } = state.arError;
+
+  let title = '同步失败';
+  if (errorCode === 'NOT_LOGGED_IN') title = '未检测到 AgentRouter 登录态';
+  else if (errorCode === 'MISSING_API_USER') title = '缺少 New-Api-User 用户 ID';
+  else if (errorCode === 'WAF_CHALLENGE') title = '需要通过站点安全校验';
+  else if (errorCode === 'TOKEN_INVALID' || errorCode === 'MISSING_TOKEN') title = 'Access Token 无效或缺失';
+  else if (errorCode === 'NETWORK_ERROR') title = '网络连接异常';
+
+  el.arErrorTitle.textContent = title;
+  el.arErrorDesc.textContent = message || '请稍后重试';
+  el.arErrorActions.textContent = '';
+
+  const baseUrl = getAgentRouterBaseUrl();
+  if (errorCode === 'NOT_LOGGED_IN' || errorCode === 'MISSING_API_USER' || errorCode === 'WAF_CHALLENGE') {
+    el.arErrorActions.appendChild(
+      makeActionBtn('打开站点', 'primary-btn is-sm', () => {
+        sendBgMessage({ type: 'OPEN_URL', url: `${baseUrl}/console` });
+      })
+    );
+    el.arErrorActions.appendChild(
+      makeActionBtn('去设置', 'ghost-btn is-sm', () => setView('settings'))
+    );
+  } else if (errorCode === 'TOKEN_INVALID' || errorCode === 'MISSING_TOKEN') {
+    el.arErrorActions.appendChild(
+      makeActionBtn('去设置', 'primary-btn is-sm', () => setView('settings'))
+    );
+  } else {
+    el.arErrorActions.appendChild(
+      makeActionBtn('重试', 'primary-btn is-sm', () => refreshAgentRouter({ isAuto: false }))
+    );
+  }
+}
+
+function renderAgentRouterHome() {
+  const baseUrl = getAgentRouterBaseUrl();
+  try {
+    const u = new URL(baseUrl);
+    el.arHostPill.textContent = u.host;
+    el.arHostPill.title = u.origin;
+  } catch {
+    el.arHostPill.textContent = 'agentrouter.org';
+  }
+
+  const arState = state.agentrouterState;
+  const user = arState?.user;
+  const unit = arState?.quotaPerUnit || user?.quotaPerUnit;
+  const apiUser = state.config?.agentrouterApiUser || user?.id;
+
+  if (user?.displayName || user?.username) {
+    const idPart = user.id ? ` (#${user.id})` : '';
+    el.arUserPill.textContent = `${user.displayName || user.username}${idPart}`;
+  } else if (apiUser) {
+    el.arUserPill.textContent = `用户 ID: ${apiUser}`;
+  } else {
+    el.arUserPill.textContent = '未同步账号';
+  }
+
+  el.arSummaryQuota.textContent = user ? formatQuotaUsd(user.quota, unit) : '--';
+  el.arSummaryUsed.textContent = user ? formatQuotaUsd(user.usedQuota, unit) : '--';
+
+  const today = getLocalDateStr();
+  const checkedToday = isAgentRouterCheckedToday(today);
+  const reward = Number(arState?.todayRewardQuota) || 0;
+  if (state.arLoading && !checkedToday) {
+    el.arSummaryToday.textContent = '同步中...';
+  } else if (checkedToday) {
+    el.arSummaryToday.textContent =
+      reward > 0 ? `已签 +${formatQuotaUsd(reward, unit)}` : '已签 (已同步)';
+  } else {
+    el.arSummaryToday.textContent = '待触发';
+  }
+
+  renderAgentRouterErrorBanner();
+}
+
 function renderMonitorView() {
   updateHeaderStatus();
   renderCheckinStrip();
+
+  const isAr = isAgentRouterActive();
+  el.anyrouterMonitorBody.hidden = isAr;
+  el.agentrouterHomePanel.hidden = !isAr;
+
+  if (isAr) {
+    renderAgentRouterHome();
+    return;
+  }
 
   const hours = state.config?.hours || 24;
   for (const btn of el.hoursSegmented.querySelectorAll('.seg-btn')) {
@@ -534,18 +738,156 @@ function renderMonitorView() {
   el.modelList.appendChild(frag);
 }
 
+function renderCheckinCalendarGrid(today, recordMap, formatTitleFn) {
+  const now = new Date();
+  const year = now.getFullYear();
+  const monthIdx = now.getMonth();
+  const monthStr = getLocalMonthStr(now);
+  el.checkinCalendarTitle.textContent = `${monthStr} 签到日历`;
+
+  const firstDayWeekday = new Date(year, monthIdx, 1).getDay();
+  const daysInMonth = new Date(year, monthIdx + 1, 0).getDate();
+
+  el.checkinCalendarGrid.textContent = '';
+  for (let i = 0; i < firstDayWeekday; i += 1) {
+    const empty = document.createElement('div');
+    empty.className = 'cal-day is-empty';
+    el.checkinCalendarGrid.appendChild(empty);
+  }
+
+  for (let day = 1; day <= daysInMonth; day += 1) {
+    const dateStr = `${monthStr}-${String(day).padStart(2, '0')}`;
+    const cell = document.createElement('div');
+    cell.className = 'cal-day';
+    cell.textContent = String(day);
+    if (dateStr === today) {
+      cell.classList.add('is-today');
+    }
+    if (recordMap.has(dateStr)) {
+      cell.classList.add('is-checked');
+      cell.title = formatTitleFn(dateStr, recordMap.get(dateStr));
+    } else {
+      cell.title = dateStr;
+    }
+    el.checkinCalendarGrid.appendChild(cell);
+  }
+}
+
+function renderAgentRouterCheckinView() {
+  const today = getLocalDateStr();
+  const arState = state.agentrouterState;
+  const user = arState?.user;
+  const unit = arState?.quotaPerUnit || user?.quotaPerUnit;
+  const checkedToday = isAgentRouterCheckedToday(today);
+  const reward = Number(arState?.todayRewardQuota) || 0;
+
+  el.checkinSubviewTitle.textContent = 'AgentRouter 每日签到';
+  el.btnOpenProfileCheckin.textContent = '打开控制台';
+  el.checkinHeroDate.textContent = user?.displayName ? `${today} · ${user.displayName}` : today;
+
+  el.checkinHeroBadge.className = 'status-badge';
+  if (state.arLoading && !user) {
+    el.checkinHeroBadge.classList.add('is-nodata');
+    el.checkinHeroBadge.textContent = '同步中';
+  } else if (checkedToday) {
+    el.checkinHeroBadge.classList.add('is-healthy');
+    el.checkinHeroBadge.textContent = '今日已签到';
+  } else {
+    el.checkinHeroBadge.classList.add('is-degraded');
+    el.checkinHeroBadge.textContent = '今日待触发';
+  }
+
+  if (checkedToday) {
+    el.checkinHeroReward.textContent =
+      reward > 0
+        ? `今日余额增量：+${formatQuotaUsd(reward, unit)}`
+        : '今日已通过 /api/user/self 触发自动签到';
+  } else {
+    el.checkinHeroReward.textContent = '查询 /api/user/self 即可自动完成今日签到';
+  }
+
+  el.btnDoCheckin.disabled = state.checkinSubmitting || state.arLoading;
+  if (state.checkinSubmitting || state.arLoading) {
+    el.btnDoCheckin.textContent = '同步中...';
+  } else if (checkedToday) {
+    el.btnDoCheckin.textContent = '重新同步';
+  } else {
+    el.btnDoCheckin.textContent = '立即签到';
+  }
+
+  const monthStr = getLocalMonthStr();
+  const recordMap = new Map();
+  let monthCount = 0;
+  for (const r of arState?.records || []) {
+    if (!r?.checkin_date) continue;
+    recordMap.set(r.checkin_date, r);
+    if (r.checkin_date.startsWith(monthStr)) {
+      monthCount += 1;
+    }
+  }
+
+  el.checkinStatLabel1.textContent = '当前余额';
+  el.checkinStatLabel2.textContent = '累计消耗';
+  el.checkinStatLabel3.textContent = '本月记录';
+  el.checkinStatMonth.textContent = user ? formatQuotaUsd(user.quota, unit) : '--';
+  el.checkinStatTotal.textContent = user ? formatQuotaUsd(user.usedQuota, unit) : '--';
+  el.checkinStatQuota.textContent = `${monthCount} 天`;
+
+  el.chkAutoCheckinVisit.checked = state.config?.agentrouterAutoCheckin !== false;
+  el.chkAutoCheckinLabel.textContent = '打开弹窗或访问 AgentRouter 时自动触发今日签到';
+  el.chkCheckinNotify.checked = state.config?.checkinNotifyEnabled !== false;
+
+  el.checkinLinkageInfo.textContent = '';
+  const linkageLines = [];
+  if (state.config?.agentrouterAutoCheckin !== false) {
+    linkageLines.push('已开启自动签到：访问 agentrouter.org 或打开弹窗时，自动调用 /api/user/self 触发签到');
+  } else {
+    linkageLines.push('已关闭自动签到（仍可随时手动点击按钮同步状态）');
+  }
+
+  if (arState?.lastAutoRunAt) {
+    const lastText = formatRelativeTime(arState.lastAutoRunAt);
+    if (arState.lastError && arState.lastErrorDate === today) {
+      const msg = arState.lastError.split(':').slice(1).join(':');
+      linkageLines.push(`上次自动触发（${lastText}）：未完成 - ${msg}`);
+    } else {
+      linkageLines.push(`上次自动触发：${lastText}`);
+    }
+  }
+  if (state.arError?.message) {
+    linkageLines.push(`接口提示：${state.arError.message}`);
+  }
+
+  for (const line of linkageLines) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    el.checkinLinkageInfo.appendChild(div);
+  }
+
+  renderCheckinCalendarGrid(today, recordMap, (dateStr, rec) => {
+    const awarded = Number(rec?.quota_awarded) || 0;
+    return awarded > 0
+      ? `${dateStr} 已签到 (+${formatQuotaUsd(awarded, unit)})`
+      : `${dateStr} 已触发 (余额 ${formatQuotaUsd(rec?.quota, unit)})`;
+  });
+}
+
 function renderCheckinView() {
   updateHeaderStatus();
   renderCheckinStrip();
 
+  if (isAgentRouterActive()) {
+    renderAgentRouterCheckinView();
+    return;
+  }
+
   const today = getLocalDateStr();
   const status = state.checkinState?.lastStatus;
   const unit = state.checkinState?.quotaPerUnit || status?.quotaPerUnit;
-  const checkedToday = Boolean(
-    (status?.todayDate === today && status?.checkedInToday) ||
-      state.checkinState?.lastSuccessDate === today
-  );
+  const checkedToday = isAnyRouterCheckedToday(today);
 
+  el.checkinSubviewTitle.textContent = 'AnyRouter 每日签到';
+  el.btnOpenProfileCheckin.textContent = '打开站内个人页';
   el.checkinHeroDate.textContent = today;
   el.checkinHeroBadge.className = 'status-badge';
   if (state.checkinLoading && !status) {
@@ -584,29 +926,33 @@ function renderCheckinView() {
     el.btnDoCheckin.textContent = '立即签到';
   }
 
+  el.checkinStatLabel1.textContent = '本月签到';
+  el.checkinStatLabel2.textContent = '累计签到';
+  el.checkinStatLabel3.textContent = '累计奖励';
   el.checkinStatMonth.textContent = status ? `${status.checkinCount} 天` : '--';
   el.checkinStatTotal.textContent = status ? `${status.totalCheckins} 天` : '--';
   el.checkinStatQuota.textContent = status ? formatQuotaUsd(status.totalQuota, unit) : '--';
 
-  // Site-visit linkage settings
+  // Auto check-in settings
   el.chkAutoCheckinVisit.checked = state.config?.autoCheckinOnVisit !== false;
+  el.chkAutoCheckinLabel.textContent = '打开弹窗、访问站点或定时刷新时自动完成今日签到';
   el.chkCheckinNotify.checked = state.config?.checkinNotifyEnabled !== false;
 
   el.checkinLinkageInfo.textContent = '';
   const linkageLines = [];
   if (state.config?.autoCheckinOnVisit !== false) {
-    linkageLines.push('已开启联动：打开或通过站点安全校验后，自动刷新模型状态并补签今日签到');
+    linkageLines.push('已开启自动签到：打开弹窗、刷新状态、访问站点或后台定时检查时自动完成今日签到');
   } else {
-    linkageLines.push('已关闭访问自动签到（仍会自动同步刷新模型状态）');
+    linkageLines.push('已关闭自动签到（仍会自动同步刷新模型状态）');
   }
 
   if (state.checkinState?.lastAutoRunAt) {
     const lastText = formatRelativeTime(state.checkinState.lastAutoRunAt);
     if (state.checkinState.lastAutoError && state.checkinState.lastAutoErrorDate === today) {
       const msg = state.checkinState.lastAutoError.split(':').slice(1).join(':');
-      linkageLines.push(`上次联动执行（${lastText}）：未完成 - ${msg}`);
+      linkageLines.push(`上次自动签到（${lastText}）：未完成 - ${msg}`);
     } else {
-      linkageLines.push(`上次联动自动检查/执行：${lastText}`);
+      linkageLines.push(`上次自动检查/执行：${lastText}`);
     }
   }
   if (state.checkinError) {
@@ -619,45 +965,14 @@ function renderCheckinView() {
     el.checkinLinkageInfo.appendChild(div);
   }
 
-  // Monthly calendar
-  const now = new Date();
-  const year = now.getFullYear();
-  const monthIdx = now.getMonth();
-  const monthStr = getLocalMonthStr(now);
-  el.checkinCalendarTitle.textContent = `${monthStr} 签到日历`;
-
   const recordMap = new Map();
   for (const r of status?.records || []) {
     recordMap.set(r.checkin_date, r.quota_awarded);
   }
-
-  const firstDayWeekday = new Date(year, monthIdx, 1).getDay();
-  const daysInMonth = new Date(year, monthIdx + 1, 0).getDate();
-
-  el.checkinCalendarGrid.textContent = '';
-  for (let i = 0; i < firstDayWeekday; i += 1) {
-    const empty = document.createElement('div');
-    empty.className = 'cal-day is-empty';
-    el.checkinCalendarGrid.appendChild(empty);
-  }
-
-  for (let day = 1; day <= daysInMonth; day += 1) {
-    const dateStr = `${monthStr}-${String(day).padStart(2, '0')}`;
-    const cell = document.createElement('div');
-    cell.className = 'cal-day';
-    cell.textContent = String(day);
-    if (dateStr === today) {
-      cell.classList.add('is-today');
-    }
-    if (recordMap.has(dateStr)) {
-      cell.classList.add('is-checked');
-      const reward = formatQuotaUsd(recordMap.get(dateStr), unit);
-      cell.title = `${dateStr} 已签到 (${reward})`;
-    } else {
-      cell.title = dateStr;
-    }
-    el.checkinCalendarGrid.appendChild(cell);
-  }
+  renderCheckinCalendarGrid(today, recordMap, (dateStr, awarded) => {
+    const reward = formatQuotaUsd(awarded, unit);
+    return `${dateStr} 已签到 (${reward})`;
+  });
 }
 
 function getAllCandidateModels() {
@@ -895,7 +1210,50 @@ function updateAuthDiagUI() {
   }
 }
 
+function updateAgentRouterAuthDiagUI() {
+  const mode = el.radioArAuthToken.checked ? 'token' : 'auto';
+  el.arAutoAuthPanel.hidden = mode !== 'auto';
+  el.arTokenPanel.hidden = mode !== 'token';
+
+  el.arAuthDiagLines.textContent = '';
+  const diag = state.agentrouterAuthStatus || {};
+  const lines = [];
+  if (diag.hasSessionCookie) {
+    lines.push('浏览器 Cookie：已登录（检测到 session 会话 Cookie）');
+  } else {
+    lines.push('浏览器 Cookie：未检测到登录会话，请先打开 agentrouter.org 登录');
+  }
+  lines.push(
+    diag.hasAcwTc ? '站点校验 Cookie：已就绪 (acw_tc)' : '站点校验 Cookie：同步时将自动获取'
+  );
+  if (diag.username) {
+    lines.push(`当前账号：${diag.username}`);
+  }
+  for (const line of lines) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    el.arAuthDiagLines.appendChild(div);
+  }
+}
+
 function renderSettingsView() {
+  updateHeaderStatus();
+  const isAr = isAgentRouterActive();
+  el.settingsAnyrouterBody.hidden = isAr;
+  el.settingsAgentrouterBody.hidden = !isAr;
+
+  if (isAr) {
+    el.inputArBaseUrl.value = getAgentRouterBaseUrl();
+    const isToken = state.config?.agentrouterAuthMode === 'token';
+    el.radioArAuthAuto.checked = !isToken;
+    el.radioArAuthToken.checked = isToken;
+    el.inputArApiUser.value = state.config?.agentrouterApiUser || '';
+    el.inputArToken.value = state.config?.agentrouterAccessToken || '';
+    el.chkArAutoCheckin.checked = state.config?.agentrouterAutoCheckin !== false;
+    updateAgentRouterAuthDiagUI();
+    return;
+  }
+
   el.inputBaseUrl.value = state.config?.baseUrl || DEFAULT_BASE_URL;
   const isManual = state.config?.authMode === 'manual';
   el.radioAuthAuto.checked = !isManual;
@@ -936,7 +1294,7 @@ async function refreshMetrics() {
   renderMonitorView();
 }
 
-async function refreshCheckinStatus() {
+async function refreshCheckinStatus({ autoCheckin = true, showAutoToast = true } = {}) {
   state.checkinLoading = true;
   state.checkinError = null;
   if (state.activeView === 'checkin') {
@@ -945,13 +1303,20 @@ async function refreshCheckinStatus() {
     renderCheckinStrip();
   }
 
-  const res = await sendBgMessage({ type: 'FETCH_CHECKIN_STATUS' });
+  const res = await sendBgMessage({ type: 'FETCH_CHECKIN_STATUS', autoCheckin });
   state.checkinLoading = false;
   state.authStatus = res.authStatus || state.authStatus;
 
   if (res.ok) {
     state.checkinState = res.checkinState;
     state.checkinError = null;
+    if (res.autoCheckedIn && showAutoToast) {
+      const unit = res.checkinState?.quotaPerUnit || res.checkinState?.lastStatus?.quotaPerUnit;
+      const reward = res.quotaAwarded > 0 ? ` (+${formatQuotaUsd(res.quotaAwarded, unit)})` : '';
+      showToast(`AnyRouter 自动签到成功${reward}`);
+    } else if (res.autoCheckinError && showAutoToast) {
+      showToast(res.autoCheckinError);
+    }
   } else {
     state.checkinError = res.message || '获取签到状态失败';
   }
@@ -962,11 +1327,96 @@ async function refreshCheckinStatus() {
     updateHeaderStatus();
     renderCheckinStrip();
   }
+  return res;
+}
+
+async function refreshAgentRouter({ isAuto = false, silent = false } = {}) {
+  if (!silent) {
+    state.arLoading = true;
+    state.arError = null;
+    if (state.activeView === 'checkin') {
+      renderCheckinView();
+    } else if (state.activeView === 'monitor') {
+      renderMonitorView();
+    } else {
+      updateHeaderStatus();
+    }
+  }
+
+  const res = await sendBgMessage({ type: 'AGENTROUTER_CHECKIN', isAuto });
+  if (!silent) {
+    state.arLoading = false;
+  }
+  if (res.agentrouterState) state.agentrouterState = res.agentrouterState;
+  if (res.agentrouterAuthStatus) state.agentrouterAuthStatus = res.agentrouterAuthStatus;
+  if (res.config) state.config = res.config;
+
+  if (res.ok) {
+    state.arError = null;
+  } else if (!silent) {
+    state.arError = {
+      errorCode: res.errorCode,
+      message: res.message,
+    };
+  }
+
+  if (state.activeView === 'checkin') {
+    renderCheckinView();
+  } else if (state.activeView === 'settings') {
+    updateHeaderStatus();
+    updateAgentRouterAuthDiagUI();
+  } else {
+    renderMonitorView();
+  }
+  return res;
 }
 
 async function handleDoCheckin() {
   if (state.checkinSubmitting) return;
   state.checkinSubmitting = true;
+
+  if (isAgentRouterActive()) {
+    state.arError = null;
+    if (state.activeView === 'checkin') {
+      renderCheckinView();
+    } else {
+      renderCheckinStrip();
+    }
+
+    const res = await sendBgMessage({ type: 'AGENTROUTER_CHECKIN', isAuto: false });
+    state.checkinSubmitting = false;
+    if (res.agentrouterState) state.agentrouterState = res.agentrouterState;
+    if (res.agentrouterAuthStatus) state.agentrouterAuthStatus = res.agentrouterAuthStatus;
+    if (res.config) state.config = res.config;
+
+    if (res.ok) {
+      state.arError = null;
+      const unit = state.agentrouterState?.quotaPerUnit;
+      if (res.alreadyCheckedIn) {
+        const bal = state.agentrouterState?.user
+          ? `，余额 ${formatQuotaUsd(state.agentrouterState.user.quota, unit)}`
+          : '';
+        showToast(`今日已触发自动签到${bal}`);
+      } else {
+        const reward = res.quotaAwarded > 0 ? ` (+${formatQuotaUsd(res.quotaAwarded, unit)})` : '';
+        showToast(`AgentRouter 签到同步成功${reward}`);
+      }
+    } else {
+      state.arError = {
+        errorCode: res.errorCode,
+        message: res.message,
+      };
+      showToast(res.message || '同步失败');
+    }
+
+    if (state.activeView === 'checkin') {
+      renderCheckinView();
+    } else {
+      renderMonitorView();
+    }
+    return;
+  }
+
   state.checkinError = null;
   if (state.activeView === 'checkin') {
     renderCheckinView();
@@ -1010,38 +1460,93 @@ function arraysEqual(a, b) {
   return a.every((v, i) => v === b[i]);
 }
 
+async function switchSite(siteId) {
+  if (!siteId || state.config?.activeSite === siteId) return;
+  await saveConfigPatch({ activeSite: siteId });
+
+  if (siteId === SITE_IDS.AGENTROUTER && state.activeView === 'models') {
+    setView('monitor');
+  } else if (state.activeView === 'checkin') {
+    renderCheckinView();
+  } else if (state.activeView === 'settings') {
+    renderSettingsView();
+  } else {
+    renderMonitorView();
+  }
+
+  const today = getLocalDateStr();
+  if (siteId === SITE_IDS.AGENTROUTER) {
+    if (!state.agentrouterState?.lastCheckedAt || !isAgentRouterCheckedToday(today)) {
+      const arAuto =
+        state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday(today);
+      await refreshAgentRouter({ isAuto: arAuto });
+    }
+  } else if (
+    !state.metrics ||
+    (!isAnyRouterCheckedToday(today) && state.config?.autoCheckinOnVisit !== false)
+  ) {
+    const tasks = [refreshCheckinStatus({ autoCheckin: true })];
+    if (!state.metrics) {
+      tasks.unshift(refreshMetrics());
+    }
+    await Promise.all(tasks);
+  }
+}
+
 function bindEvents() {
+  el.btnSiteAnyrouter.addEventListener('click', () => switchSite(SITE_IDS.ANYROUTER));
+  el.btnSiteAgentrouter.addEventListener('click', () => switchSite(SITE_IDS.AGENTROUTER));
+
+  const refreshAgentRouterWithAuto = () => {
+    const arAuto =
+      state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday();
+    return refreshAgentRouter({ isAuto: arAuto });
+  };
+
   el.btnRefresh.addEventListener('click', () => {
-    refreshMetrics();
-    refreshCheckinStatus();
+    if (isAgentRouterActive()) {
+      refreshAgentRouterWithAuto();
+    } else {
+      refreshMetrics();
+      refreshCheckinStatus({ autoCheckin: true });
+    }
   });
   el.btnOpenCheckin.addEventListener('click', () => {
     setView('checkin');
-    refreshCheckinStatus();
+    if (isAgentRouterActive()) {
+      refreshAgentRouterWithAuto();
+    } else {
+      refreshCheckinStatus({ autoCheckin: true });
+    }
   });
   el.btnOpenModels.addEventListener('click', () => setView('models'));
   el.btnOpenSettings.addEventListener('click', () => setView('settings'));
   el.btnOpenSite.addEventListener('click', () => {
-    const baseUrl = state.config?.baseUrl || DEFAULT_BASE_URL;
-    sendBgMessage({ type: 'OPEN_URL', url: `${baseUrl}/pricing` });
+    if (isAgentRouterActive()) {
+      sendBgMessage({ type: 'OPEN_URL', url: `${getAgentRouterBaseUrl()}/console` });
+    } else {
+      const baseUrl = state.config?.baseUrl || DEFAULT_BASE_URL;
+      sendBgMessage({ type: 'OPEN_URL', url: `${baseUrl}/pricing` });
+    }
   });
 
   // Home check-in strip
-  el.checkinStripOpen.addEventListener('click', () => {
+  const openCheckinFromStrip = () => {
     setView('checkin');
-    refreshCheckinStatus();
-  });
+    if (isAgentRouterActive()) {
+      refreshAgentRouterWithAuto();
+    } else {
+      refreshCheckinStatus({ autoCheckin: true });
+    }
+  };
+  el.checkinStripOpen.addEventListener('click', openCheckinFromStrip);
   el.checkinStripOpen.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' || ev.key === ' ') {
       ev.preventDefault();
-      setView('checkin');
-      refreshCheckinStatus();
+      openCheckinFromStrip();
     }
   });
-  el.btnCheckinDetail.addEventListener('click', () => {
-    setView('checkin');
-    refreshCheckinStatus();
-  });
+  el.btnCheckinDetail.addEventListener('click', openCheckinFromStrip);
   el.btnQuickCheckin.addEventListener('click', handleDoCheckin);
 
   // Check-in subview
@@ -1049,30 +1554,48 @@ function bindEvents() {
     setView('monitor');
     renderMonitorView();
   });
-  el.btnRefreshCheckin.addEventListener('click', refreshCheckinStatus);
+  el.btnRefreshCheckin.addEventListener('click', () => {
+    if (isAgentRouterActive()) {
+      refreshAgentRouterWithAuto();
+    } else {
+      refreshCheckinStatus({ autoCheckin: true });
+    }
+  });
   el.btnDoCheckin.addEventListener('click', handleDoCheckin);
   el.btnOpenProfileCheckin.addEventListener('click', () => {
-    const baseUrl = state.config?.baseUrl || DEFAULT_BASE_URL;
-    sendBgMessage({ type: 'OPEN_URL', url: `${baseUrl}/profile` });
+    if (isAgentRouterActive()) {
+      sendBgMessage({ type: 'OPEN_URL', url: `${getAgentRouterBaseUrl()}/console` });
+    } else {
+      const baseUrl = state.config?.baseUrl || DEFAULT_BASE_URL;
+      sendBgMessage({ type: 'OPEN_URL', url: `${baseUrl}/profile` });
+    }
   });
 
   const saveLinkageSettings = async (changedKey) => {
-    const autoCheckinOnVisit = el.chkAutoCheckinVisit.checked;
+    const autoCheckin = el.chkAutoCheckinVisit.checked;
     const checkinNotifyEnabled = el.chkCheckinNotify.checked;
-    await saveConfigPatch({
-      autoCheckinOnVisit,
-      checkinNotifyEnabled,
-    });
+    const patch = isAgentRouterActive()
+      ? { agentrouterAutoCheckin: autoCheckin, checkinNotifyEnabled }
+      : { autoCheckinOnVisit: autoCheckin, checkinNotifyEnabled };
+    await saveConfigPatch(patch);
     renderCheckinView();
     if (changedKey === 'notify') {
       showToast(checkinNotifyEnabled ? '已开启签到桌面通知' : '已关闭签到桌面通知');
     } else {
-      showToast(autoCheckinOnVisit ? '已开启站点访问自动补签' : '已关闭访问自动补签');
+      showToast(autoCheckin ? '已开启自动签到' : '已关闭自动签到');
     }
   };
 
   el.chkAutoCheckinVisit.addEventListener('change', () => saveLinkageSettings('visit'));
   el.chkCheckinNotify.addEventListener('change', () => saveLinkageSettings('notify'));
+
+  // AgentRouter home buttons
+  el.btnArOpenPricing.addEventListener('click', () => {
+    sendBgMessage({ type: 'OPEN_URL', url: `${getAgentRouterBaseUrl()}/pricing` });
+  });
+  el.btnArOpenConsole.addEventListener('click', () => {
+    sendBgMessage({ type: 'OPEN_URL', url: `${getAgentRouterBaseUrl()}/console` });
+  });
 
   // Monitor controls
   el.hoursSegmented.addEventListener('click', async (ev) => {
@@ -1231,7 +1754,67 @@ function bindEvents() {
     sendBgMessage({ type: 'OPEN_URL', url: `${baseUrl}/login` });
   });
 
+  // AgentRouter settings events
+  el.radioArAuthAuto.addEventListener('change', updateAgentRouterAuthDiagUI);
+  el.radioArAuthToken.addEventListener('change', updateAgentRouterAuthDiagUI);
+  el.btnArToggleToken.addEventListener('click', () => {
+    const isHidden = el.inputArToken.type === 'password';
+    el.inputArToken.type = isHidden ? 'text' : 'password';
+    el.btnArToggleToken.textContent = isHidden ? '隐藏' : '显示';
+  });
+  el.btnArOpenLogin.addEventListener('click', () => {
+    sendBgMessage({ type: 'OPEN_URL', url: `${getAgentRouterBaseUrl()}/login` });
+  });
+  el.btnArSyncNow.addEventListener('click', async () => {
+    el.btnArSyncNow.disabled = true;
+    const apiUser = el.inputArApiUser.value.trim();
+    if (apiUser !== (state.config?.agentrouterApiUser || '')) {
+      await saveConfigPatch({ agentrouterApiUser: apiUser });
+    }
+    const res = await refreshAgentRouter({ isAuto: false });
+    el.btnArSyncNow.disabled = false;
+    updateAgentRouterAuthDiagUI();
+    showToast(res.ok ? 'AgentRouter 同步成功' : res.message || '同步失败');
+  });
+
   el.btnSaveSettings.addEventListener('click', async () => {
+    if (isAgentRouterActive()) {
+      let normalizedArUrl;
+      try {
+        normalizedArUrl = normalizeBaseUrl(el.inputArBaseUrl.value || DEFAULT_AGENTROUTER_BASE_URL);
+      } catch (err) {
+        showToast(err.message);
+        return;
+      }
+
+      if (normalizedArUrl !== DEFAULT_AGENTROUTER_BASE_URL) {
+        const granted = await ensureHostPermission(normalizedArUrl);
+        if (!granted) {
+          showToast('未获得访问该域名的权限，无法保存');
+          return;
+        }
+      }
+
+      const arAuthMode = el.radioArAuthToken.checked ? 'token' : 'auto';
+      const arToken = cleanBearerToken(el.inputArToken.value);
+      if (arAuthMode === 'token' && !arToken) {
+        showToast('请先填写 Access Token 或切换为自动模式');
+        return;
+      }
+
+      await saveConfigPatch({
+        agentrouterBaseUrl: normalizedArUrl,
+        agentrouterAuthMode: arAuthMode,
+        agentrouterApiUser: el.inputArApiUser.value.trim(),
+        agentrouterAccessToken: arToken,
+        agentrouterAutoCheckin: el.chkArAutoCheckin.checked,
+      });
+      showToast('AgentRouter 设置已保存');
+      setView('monitor');
+      await refreshAgentRouter({ isAuto: false });
+      return;
+    }
+
     let normalizedUrl;
     try {
       normalizedUrl = normalizeBaseUrl(el.inputBaseUrl.value);
@@ -1322,6 +1905,8 @@ function bindEvents() {
 
 function cacheDomElements() {
   const ids = [
+    'brand-title',
+    'incognito-badge',
     'conn-dot',
     'last-updated-text',
     'btn-refresh',
@@ -1331,10 +1916,27 @@ function cacheDomElements() {
     'selected-count-badge',
     'btn-open-settings',
     'btn-open-site',
+    'btn-site-anyrouter',
+    'site-dot-anyrouter',
+    'btn-site-agentrouter',
+    'site-dot-agentrouter',
     'view-monitor',
     'view-checkin',
     'view-models',
     'view-settings',
+    'anyrouter-monitor-body',
+    'agentrouter-home-panel',
+    'ar-user-pill',
+    'ar-host-pill',
+    'ar-summary-quota',
+    'ar-summary-used',
+    'ar-summary-today',
+    'ar-error-banner',
+    'ar-error-title',
+    'ar-error-desc',
+    'ar-error-actions',
+    'btn-ar-open-pricing',
+    'btn-ar-open-console',
     'hours-segmented',
     'site-host-pill',
     'checkin-strip-open',
@@ -1355,15 +1957,20 @@ function cacheDomElements() {
     'error-actions',
     'model-list',
     'btn-checkin-back',
+    'checkin-subview-title',
     'btn-refresh-checkin',
     'checkin-hero-badge',
     'checkin-hero-date',
     'checkin-hero-reward',
     'btn-do-checkin',
+    'checkin-stat-label-1',
+    'checkin-stat-label-2',
+    'checkin-stat-label-3',
     'checkin-stat-month',
     'checkin-stat-total',
     'checkin-stat-quota',
     'chk-auto-checkin-visit',
+    'chk-auto-checkin-label',
     'chk-checkin-notify',
     'checkin-linkage-info',
     'checkin-calendar-title',
@@ -1384,6 +1991,8 @@ function cacheDomElements() {
     'chk-show-extra',
     'btn-settings-back',
     'btn-save-settings',
+    'settings-anyrouter-body',
+    'settings-agentrouter-body',
     'input-base-url',
     'radio-auth-auto',
     'radio-auth-manual',
@@ -1401,10 +2010,22 @@ function cacheDomElements() {
     'curl-preview',
     'btn-import-curl-models',
     'btn-import-curl-all',
+    'input-ar-base-url',
+    'radio-ar-auth-auto',
+    'radio-ar-auth-token',
+    'ar-auto-auth-panel',
+    'ar-auth-diag-lines',
+    'input-ar-api-user',
+    'btn-ar-open-login',
+    'btn-ar-sync-now',
+    'ar-token-panel',
+    'input-ar-token',
+    'btn-ar-toggle-token',
+    'chk-ar-auto-checkin',
     'toast',
   ];
   for (const id of ids) {
-    const camel = id.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+    const camel = id.replace(/-([a-z0-9])/g, (_, ch) => ch.toUpperCase());
     el[camel] = $(id);
   }
 }
@@ -1415,16 +2036,22 @@ async function init() {
 
   const initial = await sendBgMessage({ type: 'GET_INITIAL_STATE' });
   if (initial.ok) {
+    state.isIncognito = Boolean(initial.isIncognito || chrome.extension?.inIncognitoContext);
     state.config = initial.config;
     state.metrics = initial.cache?.metrics || null;
     state.fetchedAt = initial.cache?.fetchedAt || null;
     state.catalogModels = initial.cache?.catalogModels || [];
     state.checkinState = initial.checkinState || null;
     state.authStatus = initial.authStatus || null;
+    state.agentrouterState = initial.agentrouterState || null;
+    state.agentrouterAuthStatus = initial.agentrouterAuthStatus || null;
   }
 
   chrome.runtime.onMessage.addListener((message) => {
     if (message?.type !== 'DATA_UPDATED') return;
+    if (message.config) {
+      state.config = message.config;
+    }
     if (message.metrics) {
       state.metrics = message.metrics;
       state.fetchedAt = message.fetchedAt || Date.now();
@@ -1437,18 +2064,61 @@ async function init() {
     if (message.authStatus) {
       state.authStatus = message.authStatus;
     }
+    if (message.agentrouterState) {
+      state.agentrouterState = message.agentrouterState;
+      state.arError = null;
+    }
+    if (message.agentrouterAuthStatus) {
+      state.agentrouterAuthStatus = message.agentrouterAuthStatus;
+    }
     if (state.activeView === 'checkin') {
       renderCheckinView();
     } else {
       renderMonitorView();
       if (state.activeView === 'settings') {
-        updateAuthDiagUI();
+        if (isAgentRouterActive()) {
+          updateAgentRouterAuthDiagUI();
+        } else {
+          updateAuthDiagUI();
+        }
       }
     }
   });
 
   renderMonitorView();
-  await Promise.all([refreshMetrics(), refreshCheckinStatus()]);
+  const today = getLocalDateStr();
+  if (isAgentRouterActive()) {
+    const arAuto =
+      state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday(today);
+    await refreshAgentRouter({ isAuto: arAuto });
+
+    const anyAuthReady =
+      state.config?.authMode === 'manual'
+        ? Boolean(state.config?.manualToken)
+        : Boolean(state.authStatus?.hasRefreshCookie);
+    if (
+      state.config?.autoCheckinOnVisit !== false &&
+      !isAnyRouterCheckedToday(today) &&
+      anyAuthReady
+    ) {
+      sendBgMessage({ type: 'FETCH_CHECKIN_STATUS', autoCheckin: true }).then((res) => {
+        if (res?.authStatus) state.authStatus = res.authStatus;
+        if (res?.ok && res.checkinState) {
+          state.checkinState = res.checkinState;
+          updateHeaderStatus();
+        }
+      });
+    }
+  } else {
+    await Promise.all([refreshMetrics(), refreshCheckinStatus({ autoCheckin: true })]);
+    const arAuth = state.agentrouterAuthStatus;
+    const arReady =
+      arAuth &&
+      (arAuth.authMode === 'token' ? arAuth.hasAccessToken : arAuth.hasSessionCookie);
+    if (state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday(today) && arReady) {
+      refreshAgentRouter({ isAuto: true, silent: true });
+    }
+  }
 }
 
 document.addEventListener('DOMContentLoaded', init);
