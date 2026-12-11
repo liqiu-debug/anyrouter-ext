@@ -32,4 +32,6 @@
   setTimeout(trySyncUser, 500);
   setTimeout(trySyncUser, 1500);
   setTimeout(trySyncUser, 3000);
+  setTimeout(trySyncUser, 6000);
+  window.addEventListener('storage', trySyncUser);
 })();

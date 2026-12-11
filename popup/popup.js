@@ -231,7 +231,7 @@ function renderCheckinStrip() {
     el.checkinStripDot.classList.toggle('is-pending', !checkedToday);
 
     if (state.checkinSubmitting) {
-      el.checkinStripText.textContent = '正在同步 AgentRouter 签到...';
+      el.checkinStripText.textContent = '正在执行 AgentRouter 重登签到...';
     } else if (checkedToday) {
       const rewardPart = reward > 0 ? ` (+${formatQuotaUsd(reward, unit)})` : '';
       const balPart = bal ? ` · 余额 ${bal}` : '';
@@ -241,19 +241,19 @@ function renderCheckinStrip() {
     } else if (state.arError && !arState?.user) {
       el.checkinStripText.textContent = '未获取 AgentRouter 状态';
     } else {
-      el.checkinStripText.textContent = '今日尚未触发签到';
+      el.checkinStripText.textContent = '今日尚未重登签到';
     }
 
     if (state.config?.agentrouterAutoCheckin !== false) {
       el.checkinAutoTag.hidden = false;
-      el.checkinAutoTag.textContent = '自动签到';
+      el.checkinAutoTag.textContent = '自动重登';
     } else {
       el.checkinAutoTag.hidden = true;
     }
 
     el.btnQuickCheckin.hidden = checkedToday;
     el.btnQuickCheckin.disabled = state.checkinSubmitting;
-    el.btnQuickCheckin.textContent = state.checkinSubmitting ? '签到中...' : '立即签到';
+    el.btnQuickCheckin.textContent = state.checkinSubmitting ? '重登中...' : '重登签到';
     return;
   }
 
@@ -569,6 +569,15 @@ function createModelCard(item, hours) {
   return card;
 }
 
+function formatOauthProviderLabel(pref, diag = null) {
+  if (pref === 'github') return 'GitHub OAuth';
+  if (pref === 'linuxdo') return 'Linux.do OAuth';
+  if (pref === 'none') return '仅同步余额（不自动重登）';
+  if (diag?.detectedOauthProvider === 'github') return '自动识别 (GitHub)';
+  if (diag?.detectedOauthProvider === 'linuxdo') return '自动识别 (Linux.do)';
+  return '自动识别 (暂未检测到绑定)';
+}
+
 function renderAgentRouterErrorBanner() {
   if (!state.arError) {
     el.arErrorBanner.hidden = true;
@@ -582,6 +591,11 @@ function renderAgentRouterErrorBanner() {
   else if (errorCode === 'MISSING_API_USER') title = '缺少 New-Api-User 用户 ID';
   else if (errorCode === 'WAF_CHALLENGE') title = '需要通过站点安全校验';
   else if (errorCode === 'TOKEN_INVALID' || errorCode === 'MISSING_TOKEN') title = 'Access Token 无效或缺失';
+  else if (errorCode === 'OAUTH_INTERACTION_REQUIRED') title = 'OAuth 重登需要手动确认';
+  else if (errorCode === 'OAUTH_CANCELLED') title = '已取消 OAuth 重登';
+  else if (errorCode === 'OAUTH_PROVIDER_REQUIRED') title = '未选择 OAuth 登录方式';
+  else if (errorCode === 'OAUTH_REQUIRES_COOKIE') title = 'Token 模式不支持自动重登';
+  else if (errorCode === 'OAUTH_UNSUPPORTED' || errorCode === 'OAUTH_STATE_ERROR') title = 'OAuth 重登准备失败';
   else if (errorCode === 'NETWORK_ERROR') title = '网络连接异常';
 
   el.arErrorTitle.textContent = title;
@@ -589,7 +603,18 @@ function renderAgentRouterErrorBanner() {
   el.arErrorActions.textContent = '';
 
   const baseUrl = getAgentRouterBaseUrl();
-  if (errorCode === 'NOT_LOGGED_IN' || errorCode === 'MISSING_API_USER' || errorCode === 'WAF_CHALLENGE') {
+  if (errorCode === 'OAUTH_INTERACTION_REQUIRED' || errorCode === 'OAUTH_CANCELLED') {
+    el.arErrorActions.appendChild(
+      makeActionBtn('立即重登签到', 'primary-btn is-sm', handleDoCheckin)
+    );
+    el.arErrorActions.appendChild(
+      makeActionBtn('去设置', 'ghost-btn is-sm', () => setView('settings'))
+    );
+  } else if (
+    errorCode === 'NOT_LOGGED_IN' ||
+    errorCode === 'MISSING_API_USER' ||
+    errorCode === 'WAF_CHALLENGE'
+  ) {
     el.arErrorActions.appendChild(
       makeActionBtn('打开站点', 'primary-btn is-sm', () => {
         sendBgMessage({ type: 'OPEN_URL', url: `${baseUrl}/console` });
@@ -598,13 +623,21 @@ function renderAgentRouterErrorBanner() {
     el.arErrorActions.appendChild(
       makeActionBtn('去设置', 'ghost-btn is-sm', () => setView('settings'))
     );
-  } else if (errorCode === 'TOKEN_INVALID' || errorCode === 'MISSING_TOKEN') {
+  } else if (
+    errorCode === 'TOKEN_INVALID' ||
+    errorCode === 'MISSING_TOKEN' ||
+    errorCode === 'OAUTH_PROVIDER_REQUIRED' ||
+    errorCode === 'OAUTH_REQUIRES_COOKIE' ||
+    errorCode === 'OAUTH_UNSUPPORTED'
+  ) {
     el.arErrorActions.appendChild(
       makeActionBtn('去设置', 'primary-btn is-sm', () => setView('settings'))
     );
   } else {
     el.arErrorActions.appendChild(
-      makeActionBtn('重试', 'primary-btn is-sm', () => refreshAgentRouter({ isAuto: false }))
+      makeActionBtn('重试', 'primary-btn is-sm', () =>
+        refreshAgentRouter({ isAuto: false, mode: 'sync' })
+      )
     );
   }
 }
@@ -643,9 +676,14 @@ function renderAgentRouterHome() {
     el.arSummaryToday.textContent = '同步中...';
   } else if (checkedToday) {
     el.arSummaryToday.textContent =
-      reward > 0 ? `已签 +${formatQuotaUsd(reward, unit)}` : '已签 (已同步)';
+      reward > 0 ? `已签 +${formatQuotaUsd(reward, unit)}` : '已重登签到';
+  } else if (
+    arState?.lastErrorDate === today &&
+    arState?.lastError?.startsWith('OAUTH_INTERACTION_REQUIRED:')
+  ) {
+    el.arSummaryToday.textContent = '待确认重登';
   } else {
-    el.arSummaryToday.textContent = '待触发';
+    el.arSummaryToday.textContent = '未重登';
   }
 
   renderAgentRouterErrorBanner();
@@ -780,6 +818,14 @@ function renderAgentRouterCheckinView() {
   const unit = arState?.quotaPerUnit || user?.quotaPerUnit;
   const checkedToday = isAgentRouterCheckedToday(today);
   const reward = Number(arState?.todayRewardQuota) || 0;
+  const diag = state.agentrouterAuthStatus || {};
+  const oauthPref = state.config?.agentrouterOauthProvider || 'auto';
+  const resolvedProvider =
+    oauthPref === 'github' || oauthPref === 'linuxdo'
+      ? oauthPref
+      : oauthPref === 'none'
+      ? null
+      : diag.detectedOauthProvider || null;
 
   el.checkinSubviewTitle.textContent = 'AgentRouter 每日签到';
   el.btnOpenProfileCheckin.textContent = '打开控制台';
@@ -794,25 +840,30 @@ function renderAgentRouterCheckinView() {
     el.checkinHeroBadge.textContent = '今日已签到';
   } else {
     el.checkinHeroBadge.classList.add('is-degraded');
-    el.checkinHeroBadge.textContent = '今日待触发';
+    el.checkinHeroBadge.textContent = '今日未重登';
   }
 
   if (checkedToday) {
     el.checkinHeroReward.textContent =
       reward > 0
-        ? `今日余额增量：+${formatQuotaUsd(reward, unit)}`
-        : '今日已通过 /api/user/self 触发自动签到';
+        ? `今日到账奖励：+${formatQuotaUsd(reward, unit)}`
+        : '今日已完成 OAuth 重登签到';
+  } else if (resolvedProvider === 'github' || resolvedProvider === 'linuxdo') {
+    const pName = resolvedProvider === 'github' ? 'GitHub' : 'Linux.do';
+    el.checkinHeroReward.textContent = `退出并重新 ${pName} 登录以领取 $25 每日签到`;
   } else {
-    el.checkinHeroReward.textContent = '查询 /api/user/self 即可自动完成今日签到';
+    el.checkinHeroReward.textContent = '请先在设置中选择 GitHub / Linux.do OAuth 重登方式';
   }
 
   el.btnDoCheckin.disabled = state.checkinSubmitting || state.arLoading;
-  if (state.checkinSubmitting || state.arLoading) {
+  if (state.checkinSubmitting) {
+    el.btnDoCheckin.textContent = '重登中...';
+  } else if (state.arLoading) {
     el.btnDoCheckin.textContent = '同步中...';
   } else if (checkedToday) {
-    el.btnDoCheckin.textContent = '重新同步';
+    el.btnDoCheckin.textContent = '刷新余额';
   } else {
-    el.btnDoCheckin.textContent = '立即签到';
+    el.btnDoCheckin.textContent = '立即重登签到';
   }
 
   const monthStr = getLocalMonthStr();
@@ -834,24 +885,36 @@ function renderAgentRouterCheckinView() {
   el.checkinStatQuota.textContent = `${monthCount} 天`;
 
   el.chkAutoCheckinVisit.checked = state.config?.agentrouterAutoCheckin !== false;
-  el.chkAutoCheckinLabel.textContent = '打开弹窗或访问 AgentRouter 时自动触发今日签到';
+  el.chkAutoCheckinLabel.textContent = '打开弹窗、访问站点或定时巡检时自动 OAuth 重登签到（$25）';
   el.chkCheckinNotify.checked = state.config?.checkinNotifyEnabled !== false;
 
   el.checkinLinkageInfo.textContent = '';
   const linkageLines = [];
   if (state.config?.agentrouterAutoCheckin !== false) {
-    linkageLines.push('已开启自动签到：访问 agentrouter.org 或打开弹窗时，自动调用 /api/user/self 触发签到');
+    linkageLines.push(
+      `已开启自动重登签到：方式为「${formatOauthProviderLabel(oauthPref, diag)}」`
+    );
   } else {
-    linkageLines.push('已关闭自动签到（仍可随时手动点击按钮同步状态）');
+    linkageLines.push('已关闭自动重登签到（仍可随时手动点击按钮重登或刷新余额）');
+  }
+
+  if (arState?.lastReloginAt) {
+    const pText =
+      arState.lastOauthProvider === 'github'
+        ? 'GitHub'
+        : arState.lastOauthProvider === 'linuxdo'
+        ? 'Linux.do'
+        : 'OAuth';
+    linkageLines.push(`最近重登时间：${formatRelativeTime(arState.lastReloginAt)} (${pText})`);
   }
 
   if (arState?.lastAutoRunAt) {
     const lastText = formatRelativeTime(arState.lastAutoRunAt);
     if (arState.lastError && arState.lastErrorDate === today) {
       const msg = arState.lastError.split(':').slice(1).join(':');
-      linkageLines.push(`上次自动触发（${lastText}）：未完成 - ${msg}`);
-    } else {
-      linkageLines.push(`上次自动触发：${lastText}`);
+      linkageLines.push(`上次自动检查（${lastText}）：未完成 - ${msg}`);
+    } else if (!arState?.lastReloginAt) {
+      linkageLines.push(`上次自动检查：${lastText}`);
     }
   }
   if (state.arError?.message) {
@@ -867,8 +930,8 @@ function renderAgentRouterCheckinView() {
   renderCheckinCalendarGrid(today, recordMap, (dateStr, rec) => {
     const awarded = Number(rec?.quota_awarded) || 0;
     return awarded > 0
-      ? `${dateStr} 已签到 (+${formatQuotaUsd(awarded, unit)})`
-      : `${dateStr} 已触发 (余额 ${formatQuotaUsd(rec?.quota, unit)})`;
+      ? `${dateStr} 已重登签到 (+${formatQuotaUsd(awarded, unit)})`
+      : `${dateStr} 已重登 (余额 ${formatQuotaUsd(rec?.quota, unit)})`;
   });
 }
 
@@ -1229,6 +1292,12 @@ function updateAgentRouterAuthDiagUI() {
   if (diag.username) {
     lines.push(`当前账号：${diag.username}`);
   }
+  const boundList = [];
+  if (diag.githubBound) boundList.push('GitHub');
+  if (diag.linuxdoBound) boundList.push('Linux.do');
+  lines.push(
+    `OAuth 绑定：${boundList.length > 0 ? boundList.join(' / ') : '未检测到绑定（可手动选择或查看控制台）'}`
+  );
   for (const line of lines) {
     const div = document.createElement('div');
     div.textContent = line;
@@ -1249,6 +1318,7 @@ function renderSettingsView() {
     el.radioArAuthToken.checked = isToken;
     el.inputArApiUser.value = state.config?.agentrouterApiUser || '';
     el.inputArToken.value = state.config?.agentrouterAccessToken || '';
+    el.selectArOauthProvider.value = state.config?.agentrouterOauthProvider || 'auto';
     el.chkArAutoCheckin.checked = state.config?.agentrouterAutoCheckin !== false;
     updateAgentRouterAuthDiagUI();
     return;
@@ -1330,7 +1400,11 @@ async function refreshCheckinStatus({ autoCheckin = true, showAutoToast = true }
   return res;
 }
 
-async function refreshAgentRouter({ isAuto = false, silent = false } = {}) {
+async function refreshAgentRouter({
+  isAuto = false,
+  mode = isAuto ? 'auto' : 'sync',
+  silent = false,
+} = {}) {
   if (!silent) {
     state.arLoading = true;
     state.arError = null;
@@ -1343,7 +1417,12 @@ async function refreshAgentRouter({ isAuto = false, silent = false } = {}) {
     }
   }
 
-  const res = await sendBgMessage({ type: 'AGENTROUTER_CHECKIN', isAuto });
+  const res = await sendBgMessage({
+    type: 'AGENTROUTER_CHECKIN',
+    isAuto,
+    mode,
+    interactive: false,
+  });
   if (!silent) {
     state.arLoading = false;
   }
@@ -1353,6 +1432,11 @@ async function refreshAgentRouter({ isAuto = false, silent = false } = {}) {
 
   if (res.ok) {
     state.arError = null;
+    if (!silent && res.reloggedIn) {
+      const unit = state.agentrouterState?.quotaPerUnit;
+      const reward = res.quotaAwarded > 0 ? ` (+${formatQuotaUsd(res.quotaAwarded, unit)})` : '';
+      showToast(`AgentRouter 重登签到成功${reward}`);
+    }
   } else if (!silent) {
     state.arError = {
       errorCode: res.errorCode,
@@ -1383,7 +1467,13 @@ async function handleDoCheckin() {
       renderCheckinStrip();
     }
 
-    const res = await sendBgMessage({ type: 'AGENTROUTER_CHECKIN', isAuto: false });
+    const checkedAlready = isAgentRouterCheckedToday();
+    const res = await sendBgMessage({
+      type: 'AGENTROUTER_CHECKIN',
+      isAuto: false,
+      mode: checkedAlready ? 'sync' : 'checkin',
+      interactive: !checkedAlready,
+    });
     state.checkinSubmitting = false;
     if (res.agentrouterState) state.agentrouterState = res.agentrouterState;
     if (res.agentrouterAuthStatus) state.agentrouterAuthStatus = res.agentrouterAuthStatus;
@@ -1392,21 +1482,25 @@ async function handleDoCheckin() {
     if (res.ok) {
       state.arError = null;
       const unit = state.agentrouterState?.quotaPerUnit;
-      if (res.alreadyCheckedIn) {
-        const bal = state.agentrouterState?.user
-          ? `，余额 ${formatQuotaUsd(state.agentrouterState.user.quota, unit)}`
-          : '';
-        showToast(`今日已触发自动签到${bal}`);
-      } else {
+      const bal = state.agentrouterState?.user
+        ? `，余额 ${formatQuotaUsd(state.agentrouterState.user.quota, unit)}`
+        : '';
+      if (res.reloggedIn) {
         const reward = res.quotaAwarded > 0 ? ` (+${formatQuotaUsd(res.quotaAwarded, unit)})` : '';
-        showToast(`AgentRouter 签到同步成功${reward}`);
+        showToast(`AgentRouter 重登签到成功${reward}`);
+      } else if (res.detectedReward) {
+        showToast(`检测到 AgentRouter 今日额度到账 (+${formatQuotaUsd(res.quotaAwarded, unit)})`);
+      } else if (res.alreadyCheckedIn) {
+        showToast(`今日已完成签到${bal}`);
+      } else {
+        showToast(`AgentRouter 余额已刷新${bal}`);
       }
     } else {
       state.arError = {
         errorCode: res.errorCode,
         message: res.message,
       };
-      showToast(res.message || '同步失败');
+      showToast(res.message || '重登签到失败');
     }
 
     if (state.activeView === 'checkin') {
@@ -1479,7 +1573,7 @@ async function switchSite(siteId) {
     if (!state.agentrouterState?.lastCheckedAt || !isAgentRouterCheckedToday(today)) {
       const arAuto =
         state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday(today);
-      await refreshAgentRouter({ isAuto: arAuto });
+      await refreshAgentRouter({ isAuto: arAuto, mode: arAuto ? 'auto' : 'sync' });
     }
   } else if (
     !state.metrics ||
@@ -1500,7 +1594,7 @@ function bindEvents() {
   const refreshAgentRouterWithAuto = () => {
     const arAuto =
       state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday();
-    return refreshAgentRouter({ isAuto: arAuto });
+    return refreshAgentRouter({ isAuto: arAuto, mode: arAuto ? 'auto' : 'sync' });
   };
 
   el.btnRefresh.addEventListener('click', () => {
@@ -1771,7 +1865,7 @@ function bindEvents() {
     if (apiUser !== (state.config?.agentrouterApiUser || '')) {
       await saveConfigPatch({ agentrouterApiUser: apiUser });
     }
-    const res = await refreshAgentRouter({ isAuto: false });
+    const res = await refreshAgentRouter({ isAuto: false, mode: 'sync' });
     el.btnArSyncNow.disabled = false;
     updateAgentRouterAuthDiagUI();
     showToast(res.ok ? 'AgentRouter 同步成功' : res.message || '同步失败');
@@ -1807,11 +1901,12 @@ function bindEvents() {
         agentrouterAuthMode: arAuthMode,
         agentrouterApiUser: el.inputArApiUser.value.trim(),
         agentrouterAccessToken: arToken,
+        agentrouterOauthProvider: el.selectArOauthProvider.value || 'auto',
         agentrouterAutoCheckin: el.chkArAutoCheckin.checked,
       });
       showToast('AgentRouter 设置已保存');
       setView('monitor');
-      await refreshAgentRouter({ isAuto: false });
+      await refreshAgentRouter({ isAuto: false, mode: 'sync' });
       return;
     }
 
@@ -2021,6 +2116,7 @@ function cacheDomElements() {
     'ar-token-panel',
     'input-ar-token',
     'btn-ar-toggle-token',
+    'select-ar-oauth-provider',
     'chk-ar-auto-checkin',
     'toast',
   ];
@@ -2090,7 +2186,7 @@ async function init() {
   if (isAgentRouterActive()) {
     const arAuto =
       state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday(today);
-    await refreshAgentRouter({ isAuto: arAuto });
+    await refreshAgentRouter({ isAuto: arAuto, mode: arAuto ? 'auto' : 'sync' });
 
     const anyAuthReady =
       state.config?.authMode === 'manual'
@@ -2116,7 +2212,7 @@ async function init() {
       arAuth &&
       (arAuth.authMode === 'token' ? arAuth.hasAccessToken : arAuth.hasSessionCookie);
     if (state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday(today) && arReady) {
-      refreshAgentRouter({ isAuto: true, silent: true });
+      refreshAgentRouter({ isAuto: true, mode: 'auto', silent: true });
     }
   }
 }

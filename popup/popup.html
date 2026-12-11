@@ -460,9 +460,18 @@
 
             <div class="panel-card">
               <div class="panel-label">签到选项</div>
+              <div class="inline-setting-row">
+                <label for="select-ar-oauth-provider">OAuth 重登方式</label>
+                <select id="select-ar-oauth-provider" class="sort-select">
+                  <option value="auto">自动识别 (GitHub / Linux.do)</option>
+                  <option value="github">GitHub OAuth</option>
+                  <option value="linuxdo">Linux.do OAuth</option>
+                  <option value="none">仅同步余额（不自动重登）</option>
+                </select>
+              </div>
               <label class="checkbox-row">
                 <input id="chk-ar-auto-checkin" type="checkbox" />
-                <span>打开弹窗或访问 AgentRouter 时自动触发今日签到</span>
+                <span>打开弹窗、访问站点或定时巡检时自动 OAuth 重登签到（$25）</span>
               </label>
             </div>
           </div>

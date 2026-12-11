@@ -27,6 +27,8 @@ import {
   inspectAgentRouterAuthStatus,
   isAgentRouterSilentSyncActive,
   notifyAgentRouterUserSynced,
+  reloginAgentRouterViaOAuth,
+  resolveAgentRouterOAuthProvider,
 } from './agentrouter_api.js';
 import {
   getContextCookieStoreId,
@@ -60,6 +62,7 @@ const INCOGNITO_ACCOUNT_DEFAULTS = {
   agentrouterAuthMode: 'auto',
   agentrouterApiUser: '',
   agentrouterAccessToken: '',
+  agentrouterOauthProvider: 'auto',
 };
 
 async function getStateStorage() {
@@ -129,6 +132,10 @@ function sanitizeConfig(raw) {
   merged.agentrouterApiUser = String(merged.agentrouterApiUser || '').trim();
   merged.agentrouterAccessToken = cleanBearerToken(merged.agentrouterAccessToken);
   merged.agentrouterAutoCheckin = merged.agentrouterAutoCheckin !== false;
+  const oauthPref = String(merged.agentrouterOauthProvider || 'auto').trim();
+  merged.agentrouterOauthProvider = ['auto', 'github', 'linuxdo', 'none'].includes(oauthPref)
+    ? oauthPref
+    : 'auto';
   return merged;
 }
 
@@ -194,6 +201,10 @@ async function getAgentRouterState(baseUrl) {
       lastCheckedAt: null,
       lastSuccessDate: null,
       todayRewardQuota: 0,
+      todayBaselineDate: null,
+      todayBaselineTotal: null,
+      lastReloginAt: null,
+      lastOauthProvider: null,
       records: [],
       lastError: null,
       lastErrorDate: null,
@@ -687,7 +698,10 @@ function scheduleSiteLinkage() {
   }, 1200);
 }
 
-async function executeAgentRouterCheckin(config, { isAuto = false } = {}) {
+async function executeAgentRouterCheckin(
+  config,
+  { isAuto = false, mode = 'auto', interactive = false } = {}
+) {
   if (agentRouterCheckinInFlight) {
     return agentRouterCheckinInFlight;
   }
@@ -696,11 +710,17 @@ async function executeAgentRouterCheckin(config, { isAuto = false } = {}) {
     const baseUrl = config.agentrouterBaseUrl || DEFAULT_AGENTROUTER_BASE_URL;
     const prevState = await getAgentRouterState(baseUrl);
     const today = getLocalDateStr();
+    const effectiveMode = mode === 'checkin' ? 'checkin' : mode === 'sync' ? 'sync' : 'auto';
     const wasCheckedToday = prevState.lastSuccessDate === today;
-    const prevDayTotal =
-      prevState.user && !wasCheckedToday
-        ? (Number(prevState.user.quota) || 0) + (Number(prevState.user.usedQuota) || 0)
-        : null;
+
+    const prevTotal = prevState.user
+      ? (Number(prevState.user.quota) || 0) + (Number(prevState.user.usedQuota) || 0)
+      : null;
+    const hasTodayBaseline =
+      prevState.todayBaselineDate === today &&
+      prevState.todayBaselineTotal !== null &&
+      Number.isFinite(Number(prevState.todayBaselineTotal));
+    const effectiveBaseline = hasTodayBaseline ? Number(prevState.todayBaselineTotal) : prevTotal;
 
     let effectiveConfig = config;
     const syncUserHandler = async (syncedId) => {
@@ -715,32 +735,17 @@ async function executeAgentRouterCheckin(config, { isAuto = false } = {}) {
       onSyncedApiUser: syncUserHandler,
     });
 
-    let finalUser = firstUser;
-    if (!wasCheckedToday || !isAuto) {
-      await sleep(300);
-      try {
-        finalUser = await fetchAgentRouterUserSelf(effectiveConfig, {
-          quotaPerUnit: firstUser.quotaPerUnit,
-          onSyncedApiUser: syncUserHandler,
-        });
-      } catch {
-        finalUser = firstUser;
-      }
+    if (firstUser.id && !effectiveConfig.agentrouterApiUser) {
+      const saved = await saveConfig({ agentrouterApiUser: firstUser.id });
+      effectiveConfig = saved.next;
     }
 
     const beforeTotal = (Number(firstUser.quota) || 0) + (Number(firstUser.usedQuota) || 0);
-    const afterTotal = (Number(finalUser.quota) || 0) + (Number(finalUser.usedQuota) || 0);
-    const sameCallDelta = Math.max(0, afterTotal - beforeTotal);
-    const crossDayDelta = prevDayTotal !== null ? Math.max(0, afterTotal - prevDayTotal) : 0;
-    const delta = Math.max(sameCallDelta, crossDayDelta);
-    const todayRewardQuota = wasCheckedToday
-      ? Math.max(Number(prevState.todayRewardQuota) || 0, delta)
-      : delta;
-
-    if (finalUser.id && !effectiveConfig.agentrouterApiUser) {
-      const saved = await saveConfig({ agentrouterApiUser: finalUser.id });
-      effectiveConfig = saved.next;
-    }
+    const nextBaselineTotal = hasTodayBaseline ? Number(prevState.todayBaselineTotal) : beforeTotal;
+    const baselineRef = Number.isFinite(effectiveBaseline) ? effectiveBaseline : beforeTotal;
+    const crossDayDelta =
+      prevTotal !== null && !wasCheckedToday ? Math.max(0, beforeTotal - prevTotal) : 0;
+    const detectedIncrease = Math.max(0, beforeTotal - baselineRef, crossDayDelta);
 
     const recordMap = new Map();
     for (const r of prevState.records || []) {
@@ -748,12 +753,164 @@ async function executeAgentRouterCheckin(config, { isAuto = false } = {}) {
         recordMap.set(r.checkin_date, r);
       }
     }
+
+    // 检测到当日真实余额增加（例如用户在官网手动退出重登），自动补记今日已签到
+    if (detectedIncrease > 0) {
+      const todayRewardQuota = wasCheckedToday
+        ? Math.max(Number(prevState.todayRewardQuota) || 0, detectedIncrease)
+        : detectedIncrease;
+      const existingTodayRec = recordMap.get(today) || {};
+      recordMap.set(today, {
+        ...existingTodayRec,
+        checkin_date: today,
+        quota_awarded: todayRewardQuota,
+        quota: firstUser.quota,
+        used_quota: firstUser.usedQuota,
+        triggered_at: Date.now(),
+      });
+      const records = Array.from(recordMap.values())
+        .sort((a, b) => a.checkin_date.localeCompare(b.checkin_date))
+        .slice(-90);
+      const nextState = await updateAgentRouterState(baseUrl, {
+        user: firstUser,
+        quotaPerUnit: firstUser.quotaPerUnit,
+        lastCheckedAt: Date.now(),
+        lastSuccessDate: today,
+        todayBaselineDate: today,
+        todayBaselineTotal: nextBaselineTotal,
+        todayRewardQuota,
+        records,
+        lastError: null,
+        lastErrorDate: null,
+        lastAutoRunAt: isAuto ? Date.now() : prevState.lastAutoRunAt,
+      });
+      if (isAuto && !wasCheckedToday) {
+        sendCheckinNotification(
+          effectiveConfig,
+          'AgentRouter 自动签到完成',
+          `检测到今日额度到账 +${formatQuotaUsd(todayRewardQuota, firstUser.quotaPerUnit)}`
+        );
+      }
+      const agentrouterAuthStatus = await inspectAgentRouterAuthStatus(effectiveConfig, nextState);
+      return {
+        ok: true,
+        checkedInToday: true,
+        alreadyCheckedIn: wasCheckedToday,
+        detectedReward: true,
+        quotaAwarded: todayRewardQuota,
+        agentrouterState: nextState,
+        agentrouterAuthStatus,
+        config: effectiveConfig,
+      };
+    }
+
+    const skipSameDayAutoInteraction =
+      isAuto &&
+      effectiveMode === 'auto' &&
+      prevState.lastErrorDate === today &&
+      prevState.lastError?.startsWith('OAUTH_INTERACTION_REQUIRED:');
+
+    const persistSyncOnly = async ({ preserveError = false } = {}) => {
+      const patch = {
+        user: firstUser,
+        quotaPerUnit: firstUser.quotaPerUnit,
+        lastCheckedAt: Date.now(),
+        todayBaselineDate: today,
+        todayBaselineTotal: nextBaselineTotal,
+      };
+      if (!preserveError) {
+        patch.lastError = null;
+        patch.lastErrorDate = null;
+      }
+      const nextState = await updateAgentRouterState(baseUrl, patch);
+      const agentrouterAuthStatus = await inspectAgentRouterAuthStatus(effectiveConfig, nextState);
+      return {
+        ok: true,
+        checkedInToday: wasCheckedToday,
+        alreadyCheckedIn: wasCheckedToday,
+        syncedOnly: true,
+        quotaAwarded: wasCheckedToday ? Number(prevState.todayRewardQuota) || 0 : 0,
+        agentrouterState: nextState,
+        agentrouterAuthStatus,
+        config: effectiveConfig,
+      };
+    };
+
+    if (
+      effectiveMode === 'sync' ||
+      (effectiveMode === 'auto' && (wasCheckedToday || !effectiveConfig.agentrouterAutoCheckin)) ||
+      skipSameDayAutoInteraction
+    ) {
+      return persistSyncOnly({ preserveError: skipSameDayAutoInteraction });
+    }
+
+    if (effectiveConfig.agentrouterAuthMode === 'token') {
+      await persistSyncOnly();
+      if (effectiveMode === 'checkin') {
+        throw new ApiError(
+          'OAUTH_REQUIRES_COOKIE',
+          'Access Token 模式不支持自动退出重登，请切换为自动 Cookie 模式或在官网重新登录'
+        );
+      }
+      return persistSyncOnly();
+    }
+
+    const provider = resolveAgentRouterOAuthProvider(effectiveConfig, firstUser);
+    if (!provider) {
+      await persistSyncOnly();
+      if (effectiveMode === 'checkin') {
+        throw new ApiError(
+          'OAUTH_PROVIDER_REQUIRED',
+          '未识别到 GitHub / Linux.do 绑定，请在设置中选择 OAuth 登录方式或手动在官网退出重登'
+        );
+      }
+      return persistSyncOnly();
+    }
+
+    // 先保存当前用户基线与绑定信息，即使 OAuth 中断也能看到账号诊断
+    await updateAgentRouterState(baseUrl, {
+      user: firstUser,
+      quotaPerUnit: firstUser.quotaPerUnit,
+      lastCheckedAt: Date.now(),
+      todayBaselineDate: today,
+      todayBaselineTotal: nextBaselineTotal,
+    });
+
+    await reloginAgentRouterViaOAuth(effectiveConfig, {
+      provider,
+      interactive: !isAuto && interactive,
+    });
+
+    await sleep(400);
+    let finalUser = firstUser;
+    try {
+      finalUser = await fetchAgentRouterUserSelf(effectiveConfig, {
+        quotaPerUnit: firstUser.quotaPerUnit,
+        onSyncedApiUser: syncUserHandler,
+      });
+    } catch {
+      finalUser = firstUser;
+    }
+
+    if (finalUser.id && !effectiveConfig.agentrouterApiUser) {
+      const saved = await saveConfig({ agentrouterApiUser: finalUser.id });
+      effectiveConfig = saved.next;
+    }
+
+    const afterTotal = (Number(finalUser.quota) || 0) + (Number(finalUser.usedQuota) || 0);
+    const reloginDelta = Math.max(0, afterTotal - beforeTotal, afterTotal - baselineRef, crossDayDelta);
+    const todayRewardQuota = wasCheckedToday
+      ? Math.max(Number(prevState.todayRewardQuota) || 0, reloginDelta)
+      : reloginDelta;
+
     recordMap.set(today, {
       checkin_date: today,
       quota_awarded: todayRewardQuota,
       quota: finalUser.quota,
       used_quota: finalUser.usedQuota,
       triggered_at: Date.now(),
+      relogin: true,
+      provider,
     });
     const records = Array.from(recordMap.values())
       .sort((a, b) => a.checkin_date.localeCompare(b.checkin_date))
@@ -764,7 +921,11 @@ async function executeAgentRouterCheckin(config, { isAuto = false } = {}) {
       quotaPerUnit: finalUser.quotaPerUnit,
       lastCheckedAt: Date.now(),
       lastSuccessDate: today,
+      todayBaselineDate: today,
+      todayBaselineTotal: nextBaselineTotal,
       todayRewardQuota,
+      lastReloginAt: Date.now(),
+      lastOauthProvider: provider,
       records,
       lastError: null,
       lastErrorDate: null,
@@ -772,21 +933,25 @@ async function executeAgentRouterCheckin(config, { isAuto = false } = {}) {
     });
 
     if (isAuto && !wasCheckedToday) {
+      const providerLabel = provider === 'github' ? 'GitHub' : 'Linux.do';
       const rewardText =
         todayRewardQuota > 0
-          ? `，奖励 ${formatQuotaUsd(todayRewardQuota, finalUser.quotaPerUnit)}`
-          : `，当前余额 ${formatQuotaUsd(finalUser.quota, finalUser.quotaPerUnit)}`;
+          ? `，到账 ${formatQuotaUsd(todayRewardQuota, finalUser.quotaPerUnit)}`
+          : `，已完成 ${providerLabel} 重登`;
       sendCheckinNotification(
         effectiveConfig,
-        'AgentRouter 自动签到完成',
-        `今日已完成登录签到${rewardText}`
+        'AgentRouter 自动重登签到完成',
+        `今日已完成重登签到${rewardText}`
       );
     }
 
     const agentrouterAuthStatus = await inspectAgentRouterAuthStatus(effectiveConfig, nextState);
     return {
       ok: true,
-      alreadyCheckedIn: wasCheckedToday,
+      checkedInToday: true,
+      alreadyCheckedIn: false,
+      reloggedIn: true,
+      provider,
       quotaAwarded: todayRewardQuota,
       agentrouterState: nextState,
       agentrouterAuthStatus,
@@ -800,7 +965,7 @@ async function executeAgentRouterCheckin(config, { isAuto = false } = {}) {
 }
 
 /**
- * 在开启 AgentRouter 自动签到且今日尚未签到时尝试触发登录签到，
+ * 在开启 AgentRouter 自动签到且今日尚未签到时尝试触发重登签到，
  * 供站点联动与后台定时巡检共用。
  */
 async function maybeAutoCheckinAgentRouter(config, { fromAlarm = false } = {}) {
@@ -848,6 +1013,18 @@ async function maybeAutoCheckinAgentRouter(config, { fromAlarm = false } = {}) {
   }
 
   if (
+    arState.lastErrorDate === today &&
+    arState.lastError?.startsWith('OAUTH_INTERACTION_REQUIRED:')
+  ) {
+    return {
+      triggered: false,
+      skippedReason: 'OAUTH_INTERACTION_REQUIRED',
+      agentrouterState: arState,
+      config: latestConfig,
+    };
+  }
+
+  if (
     fromAlarm &&
     arState.lastErrorDate === today &&
     arState.lastError?.startsWith('MISSING_API_USER:')
@@ -861,12 +1038,16 @@ async function maybeAutoCheckinAgentRouter(config, { fromAlarm = false } = {}) {
   }
 
   try {
-    const res = await executeAgentRouterCheckin(latestConfig, { isAuto: true });
+    const res = await executeAgentRouterCheckin(latestConfig, {
+      isAuto: true,
+      mode: 'auto',
+      interactive: false,
+    });
     if (res?.agentrouterState) arState = res.agentrouterState;
     if (res?.config) latestConfig = res.config;
     return {
-      triggered: true,
-      autoCheckedIn: !res?.alreadyCheckedIn,
+      triggered: Boolean(res?.reloggedIn || res?.detectedReward),
+      autoCheckedIn: Boolean(res?.reloggedIn || res?.detectedReward),
       alreadyCheckedIn: Boolean(res?.alreadyCheckedIn),
       quotaAwarded: Number(res?.quotaAwarded) || 0,
       agentrouterState: arState,
@@ -1197,18 +1378,35 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
     if (type === 'AGENTROUTER_CHECKIN') {
       const config = await getConfig();
+      const isAuto = Boolean(message?.isAuto);
+      const mode = message?.mode || (isAuto ? 'auto' : 'sync');
+      const interactive = Boolean(message?.interactive);
       try {
         const res = await executeAgentRouterCheckin(config, {
-          isAuto: Boolean(message?.isAuto),
+          isAuto,
+          mode,
+          interactive,
         });
         sendResponse(res);
       } catch (err) {
-        const arState = await getAgentRouterState(config.agentrouterBaseUrl);
+        const errCode = err instanceof ApiError ? err.code : 'API_ERROR';
+        const errMsg = err?.message || 'AgentRouter 获取用户信息或签到失败';
+        const today = getLocalDateStr();
+        let arState;
+        if (isAuto && errCode !== 'WAF_CHALLENGE') {
+          arState = await updateAgentRouterState(config.agentrouterBaseUrl, {
+            lastError: `${errCode}:${errMsg}`,
+            lastErrorDate: today,
+            lastAutoRunAt: Date.now(),
+          });
+        } else {
+          arState = await getAgentRouterState(config.agentrouterBaseUrl);
+        }
         const agentrouterAuthStatus = await inspectAgentRouterAuthStatus(config, arState);
         sendResponse({
           ok: false,
-          errorCode: err instanceof ApiError ? err.code : 'API_ERROR',
-          message: err?.message || 'AgentRouter 获取用户信息或签到失败',
+          errorCode: errCode,
+          message: errMsg,
           agentrouterState: arState,
           agentrouterAuthStatus,
         });

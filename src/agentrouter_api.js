@@ -3,14 +3,19 @@
 import { ApiError } from './api.js';
 import { DEFAULT_AGENTROUTER_BASE_URL, DEFAULT_QUOTA_PER_UNIT } from './constants.js';
 import { getContextCookieStoreId, resolveIncognitoContext } from './incognito.js';
-import { cleanBearerToken, normalizeBaseUrl } from './status.js';
+import {
+  cleanBearerToken,
+  isCookieDomainMatchingBase,
+  normalizeBaseUrl,
+} from './status.js';
 
 const silentSyncByBase = new Map();
 const silentSyncWaitersByBase = new Map();
 const lastSilentSyncAtByBase = new Map();
+const oauthReloginByBase = new Map();
 
 export function isAgentRouterSilentSyncActive() {
-  return silentSyncByBase.size > 0;
+  return silentSyncByBase.size > 0 || oauthReloginByBase.size > 0;
 }
 
 export function notifyAgentRouterUserSynced(origin, apiUser) {
@@ -181,11 +186,10 @@ export async function hasAgentRouterSessionCookie(baseUrl) {
 }
 
 /**
- * Fetch `/api/status` to seed `acw_tc` cookie and read `quota_per_unit`.
+ * Fetch `/api/status` to seed `acw_tc` cookie and read `quota_per_unit` + OAuth client IDs.
  * @param {string} baseUrl
- * @returns {Promise<number>}
  */
-export async function fetchAgentRouterStatus(baseUrl) {
+export async function fetchAgentRouterSiteConfig(baseUrl) {
   const origin = baseUrl || DEFAULT_AGENTROUTER_BASE_URL;
   try {
     const res = await fetch(`${origin}/api/status`, {
@@ -195,14 +199,339 @@ export async function fetchAgentRouterStatus(baseUrl) {
       headers: { Accept: 'application/json' },
     });
     const parsed = await parseJsonSafe(res);
-    const val = Number(parsed.data?.data?.quota_per_unit);
-    if (Number.isFinite(val) && val > 0) {
-      return val;
-    }
+    const d = parsed.data?.data && typeof parsed.data.data === 'object' ? parsed.data.data : {};
+    const val = Number(d.quota_per_unit);
+    return {
+      quotaPerUnit: Number.isFinite(val) && val > 0 ? val : DEFAULT_QUOTA_PER_UNIT,
+      githubOauth: Boolean(d.github_oauth),
+      githubClientId: String(d.github_client_id || ''),
+      linuxdoOauth: Boolean(d.linuxdo_oauth),
+      linuxdoClientId: String(d.linuxdo_client_id || ''),
+    };
   } catch {
-    // fallback below
+    return {
+      quotaPerUnit: DEFAULT_QUOTA_PER_UNIT,
+      githubOauth: false,
+      githubClientId: '',
+      linuxdoOauth: false,
+      linuxdoClientId: '',
+    };
   }
-  return DEFAULT_QUOTA_PER_UNIT;
+}
+
+/**
+ * Fetch `/api/status` to seed `acw_tc` cookie and read `quota_per_unit`.
+ * @param {string} baseUrl
+ * @returns {Promise<number>}
+ */
+export async function fetchAgentRouterStatus(baseUrl) {
+  const siteCfg = await fetchAgentRouterSiteConfig(baseUrl);
+  return siteCfg.quotaPerUnit;
+}
+
+/**
+ * Resolve which OAuth provider should be used for re-login check-in.
+ * @param {object} config
+ * @param {object|null} user
+ * @returns {'github'|'linuxdo'|null}
+ */
+export function resolveAgentRouterOAuthProvider(config, user = null) {
+  const pref = String(config?.agentrouterOauthProvider || 'auto').trim();
+  if (pref === 'github' || pref === 'linuxdo') return pref;
+  if (pref === 'none') return null;
+
+  const hasGitHub = Boolean(String(user?.githubId || '').trim());
+  const hasLinuxDo = Boolean(String(user?.linuxdoId || '').trim());
+  if (hasGitHub && !hasLinuxDo) return 'github';
+  if (hasLinuxDo && !hasGitHub) return 'linuxdo';
+  if (hasGitHub && hasLinuxDo) return 'github';
+  return null;
+}
+
+/**
+ * Backup & clear local `session` cookie, obtain OAuth state, and complete GitHub/Linux.do
+ * OAuth re-login in a popup window so AgentRouter credits the daily login check-in reward.
+ * Automatically restores the backed-up `session` cookie if aborted or interaction is needed.
+ */
+export function reloginAgentRouterViaOAuth(config, { provider, interactive = false } = {}) {
+  const baseUrl = normalizeBaseUrl(config?.agentrouterBaseUrl || DEFAULT_AGENTROUTER_BASE_URL);
+  const existing = oauthReloginByBase.get(baseUrl);
+  if (existing) return existing;
+
+  const task = (async () => {
+    const siteCfg = await fetchAgentRouterSiteConfig(baseUrl);
+    if (provider === 'github') {
+      if (!siteCfg.githubOauth || !siteCfg.githubClientId) {
+        throw new ApiError('OAUTH_UNSUPPORTED', '当前 AgentRouter 站点未启用 GitHub OAuth 登录');
+      }
+    } else if (provider === 'linuxdo') {
+      if (!siteCfg.linuxdoOauth || !siteCfg.linuxdoClientId) {
+        throw new ApiError('OAUTH_UNSUPPORTED', '当前 AgentRouter 站点未启用 Linux.do OAuth 登录');
+      }
+    } else {
+      throw new ApiError(
+        'OAUTH_PROVIDER_REQUIRED',
+        '请先在设置中选择 OAuth 登录方式（GitHub 或 Linux.do）'
+      );
+    }
+
+    const storeId = await getContextCookieStoreId();
+    const isIncognito = await resolveIncognitoContext();
+    const cookieQuery = storeId
+      ? { url: `${baseUrl}/`, name: 'session', storeId }
+      : { url: `${baseUrl}/`, name: 'session' };
+
+    const backupCookie = await chrome.cookies.get(cookieQuery).catch(() => null);
+
+    const restoreBackupCookie = async () => {
+      if (!backupCookie?.value) return;
+      try {
+        const details = {
+          url: `${baseUrl}/`,
+          name: backupCookie.name || 'session',
+          value: backupCookie.value,
+          path: backupCookie.path || '/',
+          secure: Boolean(backupCookie.secure),
+          httpOnly: Boolean(backupCookie.httpOnly),
+        };
+        if (!backupCookie.hostOnly && backupCookie.domain) {
+          details.domain = backupCookie.domain;
+        }
+        if (backupCookie.sameSite && backupCookie.sameSite !== 'unspecified') {
+          details.sameSite = backupCookie.sameSite;
+        }
+        if (Number.isFinite(backupCookie.expirationDate)) {
+          details.expirationDate = backupCookie.expirationDate;
+        }
+        if (storeId) {
+          details.storeId = storeId;
+        }
+        await chrome.cookies.set(details);
+      } catch {
+        // ignore cookie restore errors
+      }
+    };
+
+    await chrome.cookies.remove(cookieQuery).catch(() => {});
+
+    let stateRes;
+    try {
+      stateRes = await fetch(`${baseUrl}/api/oauth/state`, {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+      });
+    } catch (err) {
+      await restoreBackupCookie();
+      throw new ApiError(
+        'NETWORK_ERROR',
+        `请求 AgentRouter OAuth 状态失败：${err?.message || '网络异常'}`
+      );
+    }
+
+    const parsedState = await parseJsonSafe(stateRes);
+    if (!parsedState.isJson) {
+      await restoreBackupCookie();
+      throw new ApiError(
+        'WAF_CHALLENGE',
+        '站点返回了安全校验页，请先在浏览器打开 agentrouter.org 完成验证后重试',
+        stateRes.status
+      );
+    }
+
+    const oauthState =
+      parsedState.data?.success && typeof parsedState.data?.data === 'string'
+        ? parsedState.data.data.trim()
+        : '';
+    if (!oauthState) {
+      await restoreBackupCookie();
+      throw new ApiError(
+        'OAUTH_STATE_ERROR',
+        parsedState.data?.message || `获取 OAuth state 失败 (HTTP ${stateRes.status})`,
+        stateRes.status
+      );
+    }
+
+    const stateCookie = await chrome.cookies.get(cookieQuery).catch(() => null);
+    const stateSessionVal = stateCookie?.value || null;
+
+    const authUrl =
+      provider === 'github'
+        ? `https://github.com/login/oauth/authorize?client_id=${encodeURIComponent(
+            siteCfg.githubClientId
+          )}&state=${encodeURIComponent(oauthState)}&scope=user:email`
+        : `https://connect.linux.do/oauth2/authorize?response_type=code&client_id=${encodeURIComponent(
+            siteCfg.linuxdoClientId
+          )}&state=${encodeURIComponent(oauthState)}`;
+
+    let winId = null;
+    let targetTabId = null;
+    let resolved = false;
+    let reachedCallback = false;
+    let returnedToBaseUrl = false;
+    let freshSessionSeen = false;
+    let loginCompleted = false;
+    let userClosedWindow = false;
+    let maxTimer = null;
+    let surfaceTimer = null;
+    let finishTimer = null;
+    let resolveWait;
+
+    const waitPromise = new Promise((resolve) => {
+      resolveWait = resolve;
+    });
+
+    const cleanup = () => {
+      clearTimeout(maxTimer);
+      clearTimeout(surfaceTimer);
+      clearTimeout(finishTimer);
+      chrome.tabs?.onUpdated?.removeListener?.(onTabUpdated);
+      chrome.cookies?.onChanged?.removeListener?.(onCookieChanged);
+      chrome.windows?.onRemoved?.removeListener?.(onWindowRemoved);
+    };
+
+    const finish = () => {
+      if (resolved) return;
+      resolved = true;
+      cleanup();
+      resolveWait();
+    };
+
+    const scheduleFinish = (delayMs) => {
+      if (resolved) return;
+      clearTimeout(finishTimer);
+      finishTimer = setTimeout(finish, delayMs);
+    };
+
+    const isDistinctNewSession = (val) =>
+      Boolean(val && val !== stateSessionVal && val !== backupCookie?.value);
+
+    const onCookieChanged = (changeInfo) => {
+      if (resolved || changeInfo?.removed) return;
+      const cookie = changeInfo?.cookie;
+      if (!cookie || cookie.name !== 'session') return;
+      if (storeId && cookie.storeId && cookie.storeId !== storeId) return;
+      if (!isCookieDomainMatchingBase(cookie.domain, baseUrl)) return;
+      if (!isDistinctNewSession(cookie.value)) return;
+      freshSessionSeen = true;
+      if (reachedCallback || returnedToBaseUrl) {
+        loginCompleted = true;
+        scheduleFinish(1000);
+      }
+    };
+
+    const checkTabUrl = async (tabUrl) => {
+      if (resolved || !tabUrl) return;
+      let u;
+      try {
+        u = new URL(tabUrl);
+      } catch {
+        return;
+      }
+      if (u.origin !== baseUrl) return;
+
+      if (u.pathname.startsWith('/oauth/')) {
+        reachedCallback = true;
+        return;
+      }
+
+      if (!u.pathname.startsWith('/login')) {
+        returnedToBaseUrl = true;
+        if (reachedCallback || freshSessionSeen) {
+          loginCompleted = true;
+          scheduleFinish(800);
+          return;
+        }
+        const curCookie = await chrome.cookies.get(cookieQuery).catch(() => null);
+        if (!resolved && isDistinctNewSession(curCookie?.value)) {
+          freshSessionSeen = true;
+          loginCompleted = true;
+          scheduleFinish(800);
+        }
+      }
+    };
+
+    const onTabUpdated = (id, changeInfo, tab) => {
+      if (resolved || targetTabId === null || id !== targetTabId) return;
+      const url = changeInfo?.url || tab?.url;
+      if (url) {
+        checkTabUrl(url);
+      }
+    };
+
+    const onWindowRemoved = (removedId) => {
+      if (winId !== null && removedId === winId) {
+        if (!loginCompleted) {
+          userClosedWindow = true;
+        }
+        finish();
+      }
+    };
+
+    chrome.tabs?.onUpdated?.addListener?.(onTabUpdated);
+    chrome.cookies?.onChanged?.addListener?.(onCookieChanged);
+    chrome.windows?.onRemoved?.addListener?.(onWindowRemoved);
+
+    const totalWaitMs = interactive ? 90000 : 12000;
+    maxTimer = setTimeout(finish, totalWaitMs);
+    if (interactive) {
+      surfaceTimer = setTimeout(() => {
+        if (resolved || reachedCallback || loginCompleted || winId === null) return;
+        chrome.windows
+          ?.update?.(winId, { state: 'normal', focused: true, width: 520, height: 680 })
+          ?.catch?.(() => {});
+      }, 3500);
+    }
+
+    try {
+      // 注意：state 为 'minimized' 时不能同时传 focused 参数，否则 Chrome API 会报错
+      const createOpts = {
+        url: authUrl,
+        type: 'popup',
+        state: 'minimized',
+      };
+      if (isIncognito) {
+        createOpts.incognito = true;
+      }
+      const win = await chrome.windows.create(createOpts);
+      winId = win?.id ?? null;
+      const tab = win?.tabs?.[0];
+      targetTabId = tab?.id ?? null;
+
+      if (!winId || !targetTabId) {
+        finish();
+      } else {
+        if (tab?.url) {
+          checkTabUrl(tab.url);
+        }
+        await waitPromise;
+      }
+    } finally {
+      cleanup();
+      if (winId !== null) {
+        await chrome.windows.remove(winId).catch(() => {});
+      }
+    }
+
+    if (!loginCompleted) {
+      await restoreBackupCookie();
+      if (userClosedWindow) {
+        throw new ApiError('OAUTH_CANCELLED', '已取消 OAuth 重登，已恢复原登录会话');
+      }
+      throw new ApiError(
+        'OAUTH_INTERACTION_REQUIRED',
+        'OAuth 重登需要页面确认授权，请点击「立即重登签到」完成确认'
+      );
+    }
+
+    return { ok: true, provider };
+  })().finally(() => {
+    oauthReloginByBase.delete(baseUrl);
+  });
+
+  oauthReloginByBase.set(baseUrl, task);
+  return task;
 }
 
 /**
@@ -238,10 +567,11 @@ export async function fetchAgentRouterUserSelf(config, { quotaPerUnit, onSyncedA
     );
   }
 
-  let allowSilentSyncRetry = true;
+  let allowMissingUserSync = true;
+  let allowWafOrMismatchRetry = true;
 
-  if (authMode === 'auto' && !apiUser && allowSilentSyncRetry) {
-    allowSilentSyncRetry = false;
+  if (authMode === 'auto' && !apiUser && allowMissingUserSync) {
+    allowMissingUserSync = false;
     const syncRes = await syncAgentRouterUserSilently(baseUrl);
     if (syncRes?.apiUser) {
       apiUser = syncRes.apiUser;
@@ -278,8 +608,8 @@ export async function fetchAgentRouterUserSelf(config, { quotaPerUnit, onSyncedA
 
     const parsed = await parseJsonSafe(response);
     if (!parsed.isJson) {
-      if (allowSilentSyncRetry) {
-        allowSilentSyncRetry = false;
+      if (allowWafOrMismatchRetry) {
+        allowWafOrMismatchRetry = false;
         const syncRes = await syncAgentRouterUserSilently(baseUrl);
         if (syncRes?.apiUser && syncRes.apiUser !== apiUser) {
           apiUser = syncRes.apiUser;
@@ -299,8 +629,8 @@ export async function fetchAgentRouterUserSelf(config, { quotaPerUnit, onSyncedA
       const msg = String(json.message || '');
       const isApiUserIssue = /new-api-user|api-user|不匹配|mismatch/i.test(msg);
 
-      if (authMode === 'auto' && allowSilentSyncRetry && (isApiUserIssue || response.status === 401)) {
-        allowSilentSyncRetry = false;
+      if (authMode === 'auto' && allowWafOrMismatchRetry && (isApiUserIssue || response.status === 401)) {
+        allowWafOrMismatchRetry = false;
         const syncRes = await syncAgentRouterUserSilently(baseUrl);
         if (syncRes?.apiUser && syncRes.apiUser !== apiUser) {
           apiUser = syncRes.apiUser;
@@ -348,6 +678,8 @@ export async function fetchAgentRouterUserSelf(config, { quotaPerUnit, onSyncedA
       usedQuota: Number(u.used_quota) || 0,
       requestCount: Number(u.request_count) || 0,
       quotaPerUnit: resolvedUnit,
+      githubId: String(u.github_id || '').trim(),
+      linuxdoId: String(u.linux_do_id || '').trim(),
     };
   }
 }
@@ -371,5 +703,12 @@ export async function inspectAgentRouterAuthStatus(config, arState = null) {
     apiUser: apiUser || null,
     hasAccessToken,
     username: arState?.user?.displayName || arState?.user?.username || null,
+    oauthProvider: config?.agentrouterOauthProvider || 'auto',
+    detectedOauthProvider: resolveAgentRouterOAuthProvider(
+      { agentrouterOauthProvider: 'auto' },
+      arState?.user
+    ),
+    githubBound: Boolean(String(arState?.user?.githubId || '').trim()),
+    linuxdoBound: Boolean(String(arState?.user?.linuxdoId || '').trim()),
   };
 }

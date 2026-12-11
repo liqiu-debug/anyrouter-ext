@@ -53,6 +53,7 @@ export const DEFAULT_CONFIG = {
   agentrouterApiUser: '',
   agentrouterAccessToken: '',
   agentrouterAutoCheckin: true,
+  agentrouterOauthProvider: 'auto', // 'auto' | 'github' | 'linuxdo' | 'none'
 };
 
 export const STORAGE_KEYS = {
