@@ -3,7 +3,7 @@
   "incognito": "split",
   "name": "AnyRouter 模型状态监控",
   "short_name": "AnyRouter 状态",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "点击图标快速查看 AnyRouter 中转站自定义模型的实时可用率、延迟与速率趋势",
   "permissions": [
     "storage",
