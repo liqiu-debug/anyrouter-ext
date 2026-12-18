@@ -1,11 +1,17 @@
 /** AgentRouter authentication & user profile/check-in API client. */
 
 import { ApiError } from './api.js';
-import { DEFAULT_AGENTROUTER_BASE_URL, DEFAULT_QUOTA_PER_UNIT } from './constants.js';
+import {
+  AGENTROUTER_REWARD_MAX_USD,
+  AGENTROUTER_REWARD_MIN_USD,
+  DEFAULT_AGENTROUTER_BASE_URL,
+  DEFAULT_QUOTA_PER_UNIT,
+} from './constants.js';
 import { getContextCookieStoreId, resolveIncognitoContext } from './incognito.js';
 import {
   cleanBearerToken,
   isCookieDomainMatchingBase,
+  normalizeAgentRouterModelStatus,
   normalizeBaseUrl,
 } from './status.js';
 
@@ -438,7 +444,7 @@ export function reloginAgentRouterViaOAuth(config, { provider, interactive = fal
 
       if (!u.pathname.startsWith('/login')) {
         returnedToBaseUrl = true;
-        if (reachedCallback || freshSessionSeen) {
+        if (freshSessionSeen) {
           loginCompleted = true;
           scheduleFinish(800);
           return;
@@ -535,17 +541,55 @@ export function reloginAgentRouterViaOAuth(config, { provider, interactive = fal
 }
 
 /**
- * Query `GET /api/user/self` on AgentRouter, which also triggers automatic daily check-in.
- * Automatically opens a minimized `/console` window once when `New-Api-User` or WAF state needs sync.
- * @param {object} config
- * @param {{ quotaPerUnit?: number|null, onSyncedApiUser?: (apiUser: string) => (void|Promise<void>) }} options
+ * Validate whether an observed balance delta matches AgentRouter's daily check-in reward (~$25).
+ * Filters out tiny API pre-deduction jitter (<$20) and corrupted $0-glitch recoveries (>$30).
+ * @param {number} deltaQuota
+ * @param {number} quotaPerUnit
+ * @returns {boolean}
  */
-export async function fetchAgentRouterUserSelf(config, { quotaPerUnit, onSyncedApiUser } = {}) {
-  const baseUrl = config?.agentrouterBaseUrl || DEFAULT_AGENTROUTER_BASE_URL;
+export function isValidAgentRouterRewardDelta(
+  deltaQuota,
+  quotaPerUnit = DEFAULT_QUOTA_PER_UNIT
+) {
+  const unit = Number(quotaPerUnit) > 0 ? Number(quotaPerUnit) : DEFAULT_QUOTA_PER_UNIT;
+  const usd = Number(deltaQuota) / unit;
+  return Number.isFinite(usd) && usd >= AGENTROUTER_REWARD_MIN_USD && usd <= AGENTROUTER_REWARD_MAX_USD;
+}
+
+/**
+ * Shared authorized GET helper for AgentRouter endpoints (`/api/user/self`, `/api/user/model-status`).
+ * Waits for any in-flight OAuth re-login to settle first so temporary cookie removal won't cause false 401s.
+ * Automatically opens a minimized `/console` window once only when `New-Api-User` is missing or mismatched;
+ * does NOT blindly loop `/console` on Aliyun WAF HTML challenges.
+ */
+async function agentRouterAuthorizedGetJson(
+  config,
+  pathWithQuery,
+  {
+    quotaPerUnit,
+    onSyncedApiUser,
+    allowSilentUserSync = true,
+    needQuotaPerUnit = false,
+    fallbackErrorMessage = 'AgentRouter 接口请求失败',
+  } = {}
+) {
+  const rawBaseUrl = config?.agentrouterBaseUrl || DEFAULT_AGENTROUTER_BASE_URL;
+  let baseUrl = rawBaseUrl;
+  try {
+    baseUrl = normalizeBaseUrl(rawBaseUrl);
+  } catch {
+    baseUrl = rawBaseUrl;
+  }
+
+  const activeRelogin = oauthReloginByBase.get(baseUrl);
+  if (activeRelogin) {
+    await activeRelogin.catch(() => {});
+  }
+
   const { hasSessionCookie, hasAcwTc } = await hasAgentRouterSessionCookie(baseUrl);
 
   let resolvedUnit = Number(quotaPerUnit) > 0 ? Number(quotaPerUnit) : null;
-  if (!hasAcwTc || !resolvedUnit) {
+  if (!hasAcwTc || (needQuotaPerUnit && !resolvedUnit)) {
     resolvedUnit = await fetchAgentRouterStatus(baseUrl);
   }
 
@@ -567,8 +611,8 @@ export async function fetchAgentRouterUserSelf(config, { quotaPerUnit, onSyncedA
     );
   }
 
-  let allowMissingUserSync = true;
-  let allowWafOrMismatchRetry = true;
+  let allowMissingUserSync = allowSilentUserSync;
+  let allowMismatchRetry = allowSilentUserSync;
 
   if (authMode === 'auto' && !apiUser && allowMissingUserSync) {
     allowMissingUserSync = false;
@@ -596,7 +640,7 @@ export async function fetchAgentRouterUserSelf(config, { quotaPerUnit, onSyncedA
 
     let response;
     try {
-      response = await fetch(`${baseUrl}/api/user/self`, {
+      response = await fetch(`${baseUrl}${pathWithQuery}`, {
         method: 'GET',
         credentials: 'include',
         cache: 'no-store',
@@ -608,18 +652,9 @@ export async function fetchAgentRouterUserSelf(config, { quotaPerUnit, onSyncedA
 
     const parsed = await parseJsonSafe(response);
     if (!parsed.isJson) {
-      if (allowWafOrMismatchRetry) {
-        allowWafOrMismatchRetry = false;
-        const syncRes = await syncAgentRouterUserSilently(baseUrl);
-        if (syncRes?.apiUser && syncRes.apiUser !== apiUser) {
-          apiUser = syncRes.apiUser;
-          await onSyncedApiUser?.(apiUser);
-        }
-        continue;
-      }
       throw new ApiError(
         'WAF_CHALLENGE',
-        '站点返回了安全校验页，请先在浏览器打开 agentrouter.org 完成验证后重试',
+        '站点返回了安全校验页，请在浏览器打开验证页或控制台完成验证后重试',
         response.status
       );
     }
@@ -629,8 +664,8 @@ export async function fetchAgentRouterUserSelf(config, { quotaPerUnit, onSyncedA
       const msg = String(json.message || '');
       const isApiUserIssue = /new-api-user|api-user|不匹配|mismatch/i.test(msg);
 
-      if (authMode === 'auto' && allowWafOrMismatchRetry && (isApiUserIssue || response.status === 401)) {
-        allowWafOrMismatchRetry = false;
+      if (authMode === 'auto' && allowMismatchRetry && (isApiUserIssue || response.status === 401)) {
+        allowMismatchRetry = false;
         const syncRes = await syncAgentRouterUserSilently(baseUrl);
         if (syncRes?.apiUser && syncRes.apiUser !== apiUser) {
           apiUser = syncRes.apiUser;
@@ -662,26 +697,69 @@ export async function fetchAgentRouterUserSelf(config, { quotaPerUnit, onSyncedA
       }
       throw new ApiError(
         'API_ERROR',
-        msg || `获取 AgentRouter 用户信息失败 (HTTP ${response.status})`,
+        msg || `${fallbackErrorMessage} (HTTP ${response.status})`,
         response.status
       );
     }
 
-    const u = json.data && typeof json.data === 'object' ? json.data : {};
-    const id = u.id !== undefined && u.id !== null ? String(u.id).trim() : '';
     return {
-      id,
-      username: String(u.username || ''),
-      displayName: String(u.display_name || u.username || ''),
-      group: String(u.group || ''),
-      quota: Number(u.quota) || 0,
-      usedQuota: Number(u.used_quota) || 0,
-      requestCount: Number(u.request_count) || 0,
-      quotaPerUnit: resolvedUnit,
-      githubId: String(u.github_id || '').trim(),
-      linuxdoId: String(u.linux_do_id || '').trim(),
+      json,
+      quotaPerUnit: resolvedUnit || DEFAULT_QUOTA_PER_UNIT,
     };
   }
+}
+
+/**
+ * Query `GET /api/user/self` on AgentRouter.
+ * @param {object} config
+ * @param {{ quotaPerUnit?: number|null, onSyncedApiUser?: (apiUser: string) => (void|Promise<void>) }} options
+ */
+export async function fetchAgentRouterUserSelf(config, { quotaPerUnit, onSyncedApiUser } = {}) {
+  const { json, quotaPerUnit: resolvedUnit } = await agentRouterAuthorizedGetJson(
+    config,
+    '/api/user/self',
+    {
+      quotaPerUnit,
+      onSyncedApiUser,
+      allowSilentUserSync: true,
+      needQuotaPerUnit: true,
+      fallbackErrorMessage: '获取 AgentRouter 用户信息失败',
+    }
+  );
+
+  const u = json.data && typeof json.data === 'object' ? json.data : {};
+  const id = u.id !== undefined && u.id !== null ? String(u.id).trim() : '';
+  return {
+    id,
+    username: String(u.username || ''),
+    displayName: String(u.display_name || u.username || ''),
+    group: String(u.group || ''),
+    quota: Number(u.quota) || 0,
+    usedQuota: Number(u.used_quota) || 0,
+    requestCount: Number(u.request_count) || 0,
+    quotaPerUnit: resolvedUnit,
+    githubId: String(u.github_id || '').trim(),
+    linuxdoId: String(u.linux_do_id || '').trim(),
+  };
+}
+
+/**
+ * Query `GET /api/user/model-status` on AgentRouter and normalize the response.
+ * @param {object} config
+ * @param {{ quotaPerUnit?: number|null, onSyncedApiUser?: (apiUser: string) => (void|Promise<void>), allowSilentUserSync?: boolean }} options
+ */
+export async function fetchAgentRouterModelStatus(
+  config,
+  { quotaPerUnit, onSyncedApiUser, allowSilentUserSync = true } = {}
+) {
+  const { json } = await agentRouterAuthorizedGetJson(config, '/api/user/model-status', {
+    quotaPerUnit,
+    onSyncedApiUser,
+    allowSilentUserSync,
+    needQuotaPerUnit: false,
+    fallbackErrorMessage: '获取 AgentRouter 模型状态失败',
+  });
+  return normalizeAgentRouterModelStatus(json);
 }
 
 /**

@@ -34,6 +34,11 @@ export const HOURS_OPTIONS = [1, 6, 12, 24];
 
 export const DEFAULT_QUOTA_PER_UNIT = 500000;
 
+export const AGENTROUTER_CHECKIN_REWARD_USD = 25;
+export const AGENTROUTER_REWARD_MIN_USD = 20;
+export const AGENTROUTER_REWARD_MAX_USD = 30;
+export const AGENTROUTER_WAF_COOLDOWN_MS = 15 * 60 * 1000;
+
 export const DEFAULT_CONFIG = {
   activeSite: SITE_IDS.ANYROUTER, // 'anyrouter' | 'agentrouter'
   baseUrl: DEFAULT_BASE_URL,
@@ -54,6 +59,8 @@ export const DEFAULT_CONFIG = {
   agentrouterAccessToken: '',
   agentrouterAutoCheckin: true,
   agentrouterOauthProvider: 'auto', // 'auto' | 'github' | 'linuxdo' | 'none'
+  agentrouterFilterBy: 'all', // 'all' | 'available' | 'issue'
+  agentrouterSortBy: 'default', // 'default' | 'rate_desc' | 'rate_asc' | 'ttft_asc' | 'latency_asc' | 'name_asc'
 };
 
 export const STORAGE_KEYS = {
@@ -62,6 +69,7 @@ export const STORAGE_KEYS = {
   SESSION_AUTH: 'anyrouter_session_auth_v1',
   CHECKIN_STATE: 'anyrouter_checkin_state_v1',
   AGENTROUTER_STATE: 'agentrouter_state_v1',
+  AGENTROUTER_CACHE: 'agentrouter_model_status_cache_v1',
 };
 
 export const ALARM_NAME = 'anyrouter_auto_refresh';

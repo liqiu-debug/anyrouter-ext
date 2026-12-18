@@ -1,6 +1,7 @@
 /** Popup UI controller: strictly CSP-compliant (no inline handlers), fast cache-first render + check-in. */
 
 import {
+  AGENTROUTER_WAF_COOLDOWN_MS,
   DEFAULT_AGENTROUTER_BASE_URL,
   DEFAULT_BASE_URL,
   DEFAULT_MODELS,
@@ -8,11 +9,16 @@ import {
   SITE_IDS,
 } from '../src/constants.js';
 import {
+  AR_STATUS_META,
+  AR_TIER_META,
   STATUS_META,
   classifyStatus,
   cleanBearerToken,
   decodeJwtPayload,
+  filterAndSortAgentRouterModels,
   filterAndSortModels,
+  formatArRate,
+  formatBucketDuration,
   formatBucketTime,
   formatLatency,
   formatQuotaUsd,
@@ -40,6 +46,11 @@ const state = {
   agentrouterAuthStatus: null,
   arLoading: false,
   arError: null,
+  arModelStatus: null,
+  arModelFetchedAt: null,
+  arModelLoading: false,
+  arModelError: null,
+  arMonitorQuery: '',
   loading: false,
   error: null,
   activeView: 'monitor', // 'monitor' | 'checkin' | 'models' | 'settings'
@@ -150,10 +161,10 @@ function updateSiteSwitcherUI() {
   el.siteDotAgentrouter.classList.toggle('is-done', arDone);
   el.siteDotAgentrouter.classList.toggle('is-pending', !arDone);
 
-  el.brandTitle.textContent = isAr ? 'AgentRouter 助手' : 'AnyRouter 状态';
+  el.brandTitle.textContent = isAr ? 'AgentRouter 状态' : 'AnyRouter 状态';
   el.incognitoBadge.hidden = !state.isIncognito;
   el.btnOpenModels.hidden = isAr;
-  el.btnOpenSite.title = isAr ? '打开 AgentRouter 控制台' : '打开中转站定价页';
+  el.btnOpenSite.title = isAr ? '打开 AgentRouter 模型状态页' : '打开中转站定价页';
 }
 
 function updateHeaderStatus() {
@@ -178,22 +189,28 @@ function updateHeaderStatus() {
 
   el.connDot.classList.remove('is-ok', 'is-loading', 'is-error');
   if (isAr) {
-    const lastAt = state.agentrouterState?.lastCheckedAt;
-    if (state.arLoading) {
+    const lastAt =
+      Math.max(
+        Number(state.arModelFetchedAt) || 0,
+        Number(state.agentrouterState?.lastCheckedAt) || 0
+      ) || null;
+    const isBusy = state.arLoading || state.arModelLoading;
+    const hasErr = Boolean(state.arError || state.arModelError);
+    if (isBusy) {
       el.connDot.classList.add('is-loading');
       el.btnRefresh.classList.add('is-spinning');
-      el.lastUpdatedText.textContent = '正在同步 AgentRouter...';
+      el.lastUpdatedText.textContent = '正在刷新 AgentRouter...';
     } else {
       el.btnRefresh.classList.remove('is-spinning');
-      if (state.arError) {
+      if (hasErr) {
         el.connDot.classList.add('is-error');
         const prefix = lastAt ? `上次同步 ${formatRelativeTime(lastAt)} · ` : '';
         el.lastUpdatedText.textContent = `${prefix}本次同步失败`;
       } else if (lastAt) {
         el.connDot.classList.add('is-ok');
-        el.lastUpdatedText.textContent = `同步于 ${formatRelativeTime(lastAt)}`;
+        el.lastUpdatedText.textContent = `更新于 ${formatRelativeTime(lastAt)}`;
       } else {
-        el.lastUpdatedText.textContent = '尚未同步';
+        el.lastUpdatedText.textContent = '尚未刷新';
       }
     }
     return;
@@ -578,13 +595,209 @@ function formatOauthProviderLabel(pref, diag = null) {
   return '自动识别 (暂未检测到绑定)';
 }
 
+const AR_AUTH_PRIORITY_CODES = new Set([
+  'WAF_CHALLENGE',
+  'NOT_LOGGED_IN',
+  'MISSING_API_USER',
+  'TOKEN_INVALID',
+  'MISSING_TOKEN',
+]);
+
+function getArErrorPriority(err) {
+  if (!err) return 0;
+  if (AR_AUTH_PRIORITY_CODES.has(err.errorCode)) return 3;
+  if (String(err.errorCode || '').startsWith('OAUTH_')) return 2;
+  return 1;
+}
+
+function pickActiveArError() {
+  if (!state.arError && !state.arModelError) return null;
+  if (!state.arError) return state.arModelError;
+  if (!state.arModelError) return state.arError;
+  return getArErrorPriority(state.arModelError) > getArErrorPriority(state.arError)
+    ? state.arModelError
+    : state.arError;
+}
+
+function createArHeartbeat(item, bucketSeconds, windowHours) {
+  const wrap = document.createElement('div');
+  wrap.className = 'spark-wrap';
+
+  const heartbeat = Array.isArray(item.heartbeat) ? item.heartbeat : [];
+  if (heartbeat.length === 0) {
+    const cap = document.createElement('div');
+    cap.className = 'spark-caption';
+    cap.textContent = `近 ${windowHours}h 无心跳采样记录`;
+    wrap.appendChild(cap);
+    return wrap;
+  }
+
+  const isCompact = heartbeat.length > 72;
+  const barsRow = document.createElement('div');
+  barsRow.className = `ar-heartbeat-bars${isCompact ? ' is-compact' : ''}`;
+
+  const cap = document.createElement('div');
+  cap.className = 'spark-caption';
+  const defaultLeft = item.heartbeatStart
+    ? `最早 ${formatBucketTime(item.heartbeatStart)} · 共 ${heartbeat.length} 格`
+    : `近 ${windowHours}h · 共 ${heartbeat.length} 格`;
+  const currentTierLabel = AR_TIER_META[item.currentTier]?.label || '无调用';
+  const defaultRight = `当前 ${currentTierLabel}`;
+  const defaultLeftClass = 'spark-caption-muted';
+  const defaultRightClass = `ar-caption-tier is-tier-${item.currentTier}`;
+
+  const leftSpan = document.createElement('span');
+  leftSpan.className = defaultLeftClass;
+  leftSpan.textContent = defaultLeft;
+  const rightSpan = document.createElement('span');
+  rightSpan.className = defaultRightClass;
+  rightSpan.textContent = defaultRight;
+  cap.appendChild(leftSpan);
+  cap.appendChild(rightSpan);
+
+  heartbeat.forEach((tier, idx) => {
+    const isLatest = idx === heartbeat.length - 1;
+    const bar = document.createElement('div');
+    bar.className = `ar-heartbeat-bar is-tier-${tier}${isCompact ? ' is-compact' : ''}${
+      isLatest ? ' is-latest' : ''
+    }`;
+
+    let timeRangeText;
+    if (item.heartbeatStart) {
+      const startSec = item.heartbeatStart + idx * bucketSeconds;
+      const endSec = startSec + bucketSeconds;
+      timeRangeText = `${formatBucketTime(startSec)} ~ ${formatBucketTime(endSec)}`;
+    } else {
+      timeRangeText = `第 ${idx + 1}/${heartbeat.length} 格`;
+    }
+    const tierLabel = AR_TIER_META[tier]?.label || '无调用';
+    bar.title = `${timeRangeText} · ${tierLabel}`;
+
+    bar.addEventListener('mouseenter', () => {
+      leftSpan.textContent = timeRangeText;
+      leftSpan.className = 'spark-caption-hover';
+      rightSpan.textContent = isLatest ? `最新 · ${tierLabel}` : tierLabel;
+      rightSpan.className = `ar-caption-tier is-tier-${tier}`;
+    });
+
+    barsRow.appendChild(bar);
+  });
+
+  barsRow.addEventListener('mouseleave', () => {
+    leftSpan.textContent = defaultLeft;
+    leftSpan.className = defaultLeftClass;
+    rightSpan.textContent = defaultRight;
+    rightSpan.className = defaultRightClass;
+  });
+
+  wrap.appendChild(barsRow);
+  wrap.appendChild(cap);
+  return wrap;
+}
+
+function createArModelCard(item, bucketSeconds, windowHours) {
+  const statusMeta = AR_STATUS_META[item.status] || AR_STATUS_META.no_traffic;
+  const card = document.createElement('article');
+  card.className = 'model-card';
+
+  const head = document.createElement('div');
+  head.className = 'model-card-head';
+
+  const idWrap = document.createElement('div');
+  idWrap.className = 'model-id-wrap';
+
+  const dot = document.createElement('span');
+  dot.className = `ar-tier-dot is-tier-${item.currentTier}`;
+  dot.title = `当前档位：${AR_TIER_META[item.currentTier]?.label || '无调用'}`;
+  idWrap.appendChild(dot);
+
+  const nameBtn = document.createElement('button');
+  nameBtn.type = 'button';
+  nameBtn.className = 'model-name-btn';
+  nameBtn.textContent = item.name;
+  nameBtn.title = `点击复制模型 ID：${item.name}`;
+  nameBtn.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(item.name);
+      showToast(`已复制 ${item.name}`);
+    } catch {
+      showToast('复制失败');
+    }
+  });
+  idWrap.appendChild(nameBtn);
+
+  const right = document.createElement('div');
+  right.className = 'model-head-right';
+
+  const badge = document.createElement('span');
+  badge.className = `status-badge is-${statusMeta.badgeStatus}`;
+  badge.textContent = statusMeta.label;
+  right.appendChild(badge);
+
+  head.appendChild(idWrap);
+  head.appendChild(right);
+  card.appendChild(head);
+
+  if (Array.isArray(item.apis) && item.apis.length > 0) {
+    const apisRow = document.createElement('div');
+    apisRow.className = 'ar-api-tags';
+    for (const api of item.apis) {
+      const tag = document.createElement('span');
+      tag.className = 'ar-api-tag';
+      tag.textContent = api;
+      apisRow.appendChild(tag);
+    }
+    card.appendChild(apisRow);
+  }
+
+  const metricsRow = document.createElement('div');
+  metricsRow.className = 'metrics-row is-ar-3col';
+
+  const cells = [
+    {
+      label: `${windowHours}h 可用率`,
+      value: formatArRate(item.successRate24h),
+      valClass: item.hasData ? `is-${statusMeta.badgeStatus}` : '',
+    },
+    {
+      label: 'TTFT P90',
+      value: formatLatency(item.ttftP90Ms24h, item.ttftP90Ms24h !== null),
+      valClass: '',
+    },
+    {
+      label: '平均延迟',
+      value: formatLatency(item.avgLatencyMs, item.avgLatencyMs !== null),
+      valClass: '',
+    },
+  ];
+
+  for (const c of cells) {
+    const cell = document.createElement('div');
+    cell.className = 'metric-cell';
+    const lbl = document.createElement('span');
+    lbl.className = 'metric-label';
+    lbl.textContent = c.label;
+    const val = document.createElement('span');
+    val.className = `metric-val ${c.valClass}`.trim();
+    val.textContent = c.value;
+    cell.appendChild(lbl);
+    cell.appendChild(val);
+    metricsRow.appendChild(cell);
+  }
+
+  card.appendChild(metricsRow);
+  card.appendChild(createArHeartbeat(item, bucketSeconds, windowHours));
+  return card;
+}
+
 function renderAgentRouterErrorBanner() {
-  if (!state.arError) {
+  const activeErr = pickActiveArError();
+  if (!activeErr) {
     el.arErrorBanner.hidden = true;
     return;
   }
   el.arErrorBanner.hidden = false;
-  const { errorCode, message } = state.arError;
+  const { errorCode, message } = activeErr;
 
   let title = '同步失败';
   if (errorCode === 'NOT_LOGGED_IN') title = '未检测到 AgentRouter 登录态';
@@ -610,11 +823,23 @@ function renderAgentRouterErrorBanner() {
     el.arErrorActions.appendChild(
       makeActionBtn('去设置', 'ghost-btn is-sm', () => setView('settings'))
     );
-  } else if (
-    errorCode === 'NOT_LOGGED_IN' ||
-    errorCode === 'MISSING_API_USER' ||
-    errorCode === 'WAF_CHALLENGE'
-  ) {
+  } else if (errorCode === 'WAF_CHALLENGE') {
+    el.arErrorActions.appendChild(
+      makeActionBtn('打开验证页', 'primary-btn is-sm', () => {
+        sendBgMessage({ type: 'OPEN_URL', url: `${baseUrl}/api/user/self` });
+      })
+    );
+    el.arErrorActions.appendChild(
+      makeActionBtn('打开控制台', 'ghost-btn is-sm', () => {
+        sendBgMessage({ type: 'OPEN_URL', url: `${baseUrl}/console` });
+      })
+    );
+    el.arErrorActions.appendChild(
+      makeActionBtn('重试', 'ghost-btn is-sm', () =>
+        refreshAgentRouterAll({ isAuto: false, mode: 'sync' })
+      )
+    );
+  } else if (errorCode === 'NOT_LOGGED_IN' || errorCode === 'MISSING_API_USER') {
     el.arErrorActions.appendChild(
       makeActionBtn('打开站点', 'primary-btn is-sm', () => {
         sendBgMessage({ type: 'OPEN_URL', url: `${baseUrl}/console` });
@@ -636,7 +861,7 @@ function renderAgentRouterErrorBanner() {
   } else {
     el.arErrorActions.appendChild(
       makeActionBtn('重试', 'primary-btn is-sm', () =>
-        refreshAgentRouter({ isAuto: false, mode: 'sync' })
+        refreshAgentRouterAll({ isAuto: false, mode: 'sync' })
       )
     );
   }
@@ -666,27 +891,152 @@ function renderAgentRouterHome() {
     el.arUserPill.textContent = '未同步账号';
   }
 
+  const ms = state.arModelStatus;
+  if (ms) {
+    const dur = formatBucketDuration(ms.bucketSeconds);
+    el.arWindowPill.hidden = false;
+    el.arWindowPill.textContent = dur !== '--' ? `${ms.windowHours}h · ${dur}/格` : `${ms.windowHours}h`;
+  } else {
+    el.arWindowPill.hidden = true;
+  }
+
+  const counts = ms?.counts || {
+    operational: 0,
+    degraded: 0,
+    down: 0,
+    no_traffic: 0,
+    available: 0,
+    total: 0,
+  };
+  const upCount = ms?.tiles?.modelsUp ?? counts.available;
+  const totalCount = ms?.tiles?.modelsTotal ?? counts.total;
+  el.arSummaryModelsLabel.textContent =
+    ms && totalCount > 0 ? `可用模型 (${upCount}/${totalCount})` : '可用模型';
+
+  el.arSummaryDistribution.textContent = '';
+  const specs = [
+    { cls: 'is-healthy', text: `正常 ${counts.operational}` },
+    { cls: 'is-degraded', text: `降级 ${counts.degraded}` },
+    { cls: 'is-down', text: `异常 ${counts.down + counts.no_traffic}` },
+  ];
+  for (const s of specs) {
+    const span = document.createElement('span');
+    span.className = `pill ${s.cls}`;
+    span.textContent = s.text;
+    el.arSummaryDistribution.appendChild(span);
+  }
+
+  const winHours = ms?.windowHours || 24;
+  el.arSummaryRateLabel.textContent = `${winHours}h 可用率`;
+  el.arSummaryRate.textContent = ms ? formatArRate(ms.tiles?.successRate24h) : '--';
+
   el.arSummaryQuota.textContent = user ? formatQuotaUsd(user.quota, unit) : '--';
   el.arSummaryUsed.textContent = user ? formatQuotaUsd(user.usedQuota, unit) : '--';
 
-  const today = getLocalDateStr();
-  const checkedToday = isAgentRouterCheckedToday(today);
-  const reward = Number(arState?.todayRewardQuota) || 0;
-  if (state.arLoading && !checkedToday) {
-    el.arSummaryToday.textContent = '同步中...';
-  } else if (checkedToday) {
-    el.arSummaryToday.textContent =
-      reward > 0 ? `已签 +${formatQuotaUsd(reward, unit)}` : '已重登签到';
-  } else if (
-    arState?.lastErrorDate === today &&
-    arState?.lastError?.startsWith('OAUTH_INTERACTION_REQUIRED:')
-  ) {
-    el.arSummaryToday.textContent = '待确认重登';
+  if (ms?.banner?.text) {
+    el.arStatusBanner.hidden = false;
+    el.arStatusBanner.className = `ar-status-banner is-${ms.banner.level || 'ok'}`;
+    el.arStatusBanner.textContent = ms.banner.text;
   } else {
-    el.arSummaryToday.textContent = '未重登';
+    el.arStatusBanner.hidden = true;
+    el.arStatusBanner.textContent = '';
   }
 
+  const filterBy = state.config?.agentrouterFilterBy || 'all';
+  for (const btn of el.arFilterPills.querySelectorAll('.chip-btn')) {
+    btn.classList.toggle('is-active', btn.dataset.filter === filterBy);
+  }
+  el.arSortSelect.value = state.config?.agentrouterSortBy || 'default';
+
   renderAgentRouterErrorBanner();
+
+  el.arModelList.textContent = '';
+  if (state.arModelLoading && !ms) {
+    for (let i = 0; i < 4; i += 1) {
+      const sk = document.createElement('div');
+      sk.className = 'skeleton-card';
+      el.arModelList.appendChild(sk);
+    }
+    return;
+  }
+
+  if (!ms || (ms.models || []).length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-box';
+    const msg = document.createElement('div');
+    msg.textContent = ms
+      ? '站点暂未返回模型状态数据'
+      : '暂无 AgentRouter 模型状态数据，请确认登录后刷新';
+    empty.appendChild(msg);
+    const activeErr = pickActiveArError();
+    if (
+      activeErr &&
+      ['NOT_LOGGED_IN', 'MISSING_API_USER', 'TOKEN_INVALID', 'MISSING_TOKEN'].includes(
+        activeErr.errorCode
+      )
+    ) {
+      empty.appendChild(makeActionBtn('去设置', 'primary-btn is-sm', () => setView('settings')));
+    } else {
+      empty.appendChild(
+        makeActionBtn('立即刷新', 'primary-btn is-sm', () =>
+          refreshAgentRouterAll({ isAuto: false, mode: 'sync' })
+        )
+      );
+    }
+    el.arModelList.appendChild(empty);
+    return;
+  }
+
+  const items = filterAndSortAgentRouterModels(ms.models || [], {
+    query: state.arMonitorQuery,
+    filterBy,
+    sortBy: state.config?.agentrouterSortBy || 'default',
+  });
+
+  if (items.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-box';
+    const msg = document.createElement('div');
+    msg.textContent = '当前筛选条件下没有匹配的模型';
+    empty.appendChild(msg);
+    if (state.arMonitorQuery || filterBy !== 'all') {
+      empty.appendChild(
+        makeActionBtn('重置筛选', 'ghost-btn', async () => {
+          state.arMonitorQuery = '';
+          el.arMonitorSearch.value = '';
+          await saveConfigPatch({ agentrouterFilterBy: 'all' });
+          renderMonitorView();
+        })
+      );
+    }
+    el.arModelList.appendChild(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const item of items) {
+    frag.appendChild(createArModelCard(item, ms.bucketSeconds, ms.windowHours));
+  }
+
+  const footer = document.createElement('div');
+  footer.className = 'ar-list-footer';
+  const updatedTs = ms.generatedAt || state.arModelFetchedAt;
+  const metaSpan = document.createElement('span');
+  metaSpan.textContent = updatedTs
+    ? `数据更新于 ${formatRelativeTime(updatedTs)} · 窗口 ${ms.windowHours}h`
+    : `统计窗口 ${ms.windowHours}h`;
+  if (updatedTs) {
+    metaSpan.title = new Date(updatedTs).toLocaleString();
+  }
+  footer.appendChild(metaSpan);
+  footer.appendChild(
+    makeActionBtn('打开模型状态页', 'mini-btn', () => {
+      sendBgMessage({ type: 'OPEN_URL', url: `${baseUrl}/console/model-status` });
+    })
+  );
+  frag.appendChild(footer);
+
+  el.arModelList.appendChild(frag);
 }
 
 function renderMonitorView() {
@@ -1320,6 +1670,8 @@ function renderSettingsView() {
     el.inputArToken.value = state.config?.agentrouterAccessToken || '';
     el.selectArOauthProvider.value = state.config?.agentrouterOauthProvider || 'auto';
     el.chkArAutoCheckin.checked = state.config?.agentrouterAutoCheckin !== false;
+    el.chkArBadgeEnabled.checked = state.config?.badgeEnabled !== false;
+    el.selectArAutoRefresh.value = String(state.config?.autoRefreshMinutes || 0);
     updateAgentRouterAuthDiagUI();
     return;
   }
@@ -1433,9 +1785,13 @@ async function refreshAgentRouter({
   if (res.ok) {
     state.arError = null;
     if (!silent && res.reloggedIn) {
-      const unit = state.agentrouterState?.quotaPerUnit;
-      const reward = res.quotaAwarded > 0 ? ` (+${formatQuotaUsd(res.quotaAwarded, unit)})` : '';
-      showToast(`AgentRouter 重登签到成功${reward}`);
+      if (res.rewardVerified === false) {
+        showToast(res.message || '已完成 OAuth 重登，但余额未增加 $25');
+      } else {
+        const unit = state.agentrouterState?.quotaPerUnit;
+        const reward = res.quotaAwarded > 0 ? ` (+${formatQuotaUsd(res.quotaAwarded, unit)})` : '';
+        showToast(`AgentRouter 重登签到成功${reward}`);
+      }
     }
   } else if (!silent) {
     state.arError = {
@@ -1453,6 +1809,78 @@ async function refreshAgentRouter({
     renderMonitorView();
   }
   return res;
+}
+
+async function refreshAgentRouterModelStatus({ silent = false } = {}) {
+  if (!silent) {
+    state.arModelLoading = true;
+    state.arModelError = null;
+    if (state.activeView === 'monitor' && isAgentRouterActive()) {
+      renderMonitorView();
+    } else {
+      updateHeaderStatus();
+    }
+  }
+
+  const res = await sendBgMessage({ type: 'FETCH_AGENTROUTER_MODEL_STATUS' });
+  if (!silent) {
+    state.arModelLoading = false;
+  }
+  if (res.agentrouterState) state.agentrouterState = res.agentrouterState;
+  if (res.agentrouterAuthStatus) state.agentrouterAuthStatus = res.agentrouterAuthStatus;
+  if (res.config) state.config = res.config;
+
+  if (res.ok) {
+    state.arModelStatus = res.data;
+    state.arModelFetchedAt = res.fetchedAt || Date.now();
+    state.arModelError = null;
+  } else if (!silent) {
+    state.arModelError = {
+      errorCode: res.errorCode,
+      message: res.message,
+    };
+  }
+
+  if (state.activeView === 'checkin') {
+    renderCheckinView();
+  } else if (state.activeView === 'settings') {
+    updateHeaderStatus();
+    updateAgentRouterAuthDiagUI();
+  } else {
+    renderMonitorView();
+  }
+  return res;
+}
+
+async function refreshAgentRouterAll({
+  isAuto = false,
+  mode = isAuto ? 'auto' : 'sync',
+  silent = false,
+} = {}) {
+  const shouldReloginFirst = isAuto && mode === 'auto' && !isAgentRouterCheckedToday();
+  if (shouldReloginFirst) {
+    const arRes = await refreshAgentRouter({ isAuto: true, mode: 'auto', silent });
+    const blockedByAuthOrWaf =
+      !arRes?.ok &&
+      [
+        'NOT_LOGGED_IN',
+        'MISSING_API_USER',
+        'WAF_CHALLENGE',
+        'TOKEN_INVALID',
+        'MISSING_TOKEN',
+      ].includes(arRes?.errorCode);
+    if (blockedByAuthOrWaf) {
+      return { arRes, modelRes: null };
+    }
+    const modelRes = await refreshAgentRouterModelStatus({ silent });
+    return { arRes, modelRes };
+  }
+
+  const [arRes, modelRes] = await Promise.all([
+    refreshAgentRouter({ isAuto, mode, silent }),
+    refreshAgentRouterModelStatus({ silent }),
+  ]);
+  return { arRes, modelRes };
 }
 
 async function handleDoCheckin() {
@@ -1485,7 +1913,9 @@ async function handleDoCheckin() {
       const bal = state.agentrouterState?.user
         ? `，余额 ${formatQuotaUsd(state.agentrouterState.user.quota, unit)}`
         : '';
-      if (res.reloggedIn) {
+      if (res.reloggedIn && res.rewardVerified === false) {
+        showToast(res.message || `已完成 OAuth 重登，但余额未增加 $25${bal}`);
+      } else if (res.reloggedIn) {
         const reward = res.quotaAwarded > 0 ? ` (+${formatQuotaUsd(res.quotaAwarded, unit)})` : '';
         showToast(`AgentRouter 重登签到成功${reward}`);
       } else if (res.detectedReward) {
@@ -1570,10 +2000,32 @@ async function switchSite(siteId) {
 
   const today = getLocalDateStr();
   if (siteId === SITE_IDS.AGENTROUTER) {
-    if (!state.agentrouterState?.lastCheckedAt || !isAgentRouterCheckedToday(today)) {
+    const arWafCooling = Boolean(
+      state.agentrouterState?.lastWafAt &&
+        Date.now() - Number(state.agentrouterState.lastWafAt) < AGENTROUTER_WAF_COOLDOWN_MS
+    );
+    if (arWafCooling) {
+      state.arError = {
+        errorCode: 'WAF_CHALLENGE',
+        message: '站点此前触发了安全校验（退避保护中），可先打开验证页/控制台或点击右上角刷新重试',
+      };
+      renderMonitorView();
+      return;
+    }
+
+    const needAccountSync =
+      !state.agentrouterState?.lastCheckedAt || !isAgentRouterCheckedToday(today);
+    const needModelStatus = !state.arModelStatus;
+    if (needAccountSync || needModelStatus) {
       const arAuto =
         state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday(today);
-      await refreshAgentRouter({ isAuto: arAuto, mode: arAuto ? 'auto' : 'sync' });
+      if (needAccountSync && needModelStatus) {
+        await refreshAgentRouterAll({ isAuto: arAuto, mode: arAuto ? 'auto' : 'sync' });
+      } else if (needAccountSync) {
+        await refreshAgentRouter({ isAuto: arAuto, mode: arAuto ? 'auto' : 'sync' });
+      } else {
+        await refreshAgentRouterModelStatus();
+      }
     }
   } else if (
     !state.metrics ||
@@ -1599,7 +2051,9 @@ function bindEvents() {
 
   el.btnRefresh.addEventListener('click', () => {
     if (isAgentRouterActive()) {
-      refreshAgentRouterWithAuto();
+      const arAuto =
+        state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday();
+      refreshAgentRouterAll({ isAuto: arAuto, mode: arAuto ? 'auto' : 'sync' });
     } else {
       refreshMetrics();
       refreshCheckinStatus({ autoCheckin: true });
@@ -1617,7 +2071,10 @@ function bindEvents() {
   el.btnOpenSettings.addEventListener('click', () => setView('settings'));
   el.btnOpenSite.addEventListener('click', () => {
     if (isAgentRouterActive()) {
-      sendBgMessage({ type: 'OPEN_URL', url: `${getAgentRouterBaseUrl()}/console` });
+      sendBgMessage({
+        type: 'OPEN_URL',
+        url: `${getAgentRouterBaseUrl()}/console/model-status`,
+      });
     } else {
       const baseUrl = state.config?.baseUrl || DEFAULT_BASE_URL;
       sendBgMessage({ type: 'OPEN_URL', url: `${baseUrl}/pricing` });
@@ -1683,12 +2140,22 @@ function bindEvents() {
   el.chkAutoCheckinVisit.addEventListener('change', () => saveLinkageSettings('visit'));
   el.chkCheckinNotify.addEventListener('change', () => saveLinkageSettings('notify'));
 
-  // AgentRouter home buttons
-  el.btnArOpenPricing.addEventListener('click', () => {
-    sendBgMessage({ type: 'OPEN_URL', url: `${getAgentRouterBaseUrl()}/pricing` });
+  // AgentRouter monitor controls
+  el.arMonitorSearch.addEventListener('input', () => {
+    state.arMonitorQuery = el.arMonitorSearch.value;
+    renderMonitorView();
   });
-  el.btnArOpenConsole.addEventListener('click', () => {
-    sendBgMessage({ type: 'OPEN_URL', url: `${getAgentRouterBaseUrl()}/console` });
+
+  el.arFilterPills.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('.chip-btn');
+    if (!btn) return;
+    await saveConfigPatch({ agentrouterFilterBy: btn.dataset.filter });
+    renderMonitorView();
+  });
+
+  el.arSortSelect.addEventListener('change', async () => {
+    await saveConfigPatch({ agentrouterSortBy: el.arSortSelect.value });
+    renderMonitorView();
   });
 
   // Monitor controls
@@ -1896,6 +2363,7 @@ function bindEvents() {
         return;
       }
 
+      const prevArBaseUrl = state.config?.agentrouterBaseUrl || DEFAULT_AGENTROUTER_BASE_URL;
       await saveConfigPatch({
         agentrouterBaseUrl: normalizedArUrl,
         agentrouterAuthMode: arAuthMode,
@@ -1903,10 +2371,17 @@ function bindEvents() {
         agentrouterAccessToken: arToken,
         agentrouterOauthProvider: el.selectArOauthProvider.value || 'auto',
         agentrouterAutoCheckin: el.chkArAutoCheckin.checked,
+        badgeEnabled: el.chkArBadgeEnabled.checked,
+        autoRefreshMinutes: Number(el.selectArAutoRefresh.value) || 0,
       });
+      if (normalizedArUrl !== prevArBaseUrl) {
+        state.arModelStatus = null;
+        state.arModelFetchedAt = null;
+        state.arModelError = null;
+      }
       showToast('AgentRouter 设置已保存');
       setView('monitor');
-      await refreshAgentRouter({ isAuto: false, mode: 'sync' });
+      await refreshAgentRouterAll({ isAuto: false, mode: 'sync' });
       return;
     }
 
@@ -2022,16 +2497,23 @@ function cacheDomElements() {
     'anyrouter-monitor-body',
     'agentrouter-home-panel',
     'ar-user-pill',
+    'ar-window-pill',
     'ar-host-pill',
+    'ar-summary-models-label',
+    'ar-summary-distribution',
+    'ar-summary-rate-label',
+    'ar-summary-rate',
     'ar-summary-quota',
     'ar-summary-used',
-    'ar-summary-today',
+    'ar-status-banner',
+    'ar-monitor-search',
+    'ar-filter-pills',
+    'ar-sort-select',
     'ar-error-banner',
     'ar-error-title',
     'ar-error-desc',
     'ar-error-actions',
-    'btn-ar-open-pricing',
-    'btn-ar-open-console',
+    'ar-model-list',
     'hours-segmented',
     'site-host-pill',
     'checkin-strip-open',
@@ -2118,6 +2600,8 @@ function cacheDomElements() {
     'btn-ar-toggle-token',
     'select-ar-oauth-provider',
     'chk-ar-auto-checkin',
+    'chk-ar-badge-enabled',
+    'select-ar-auto-refresh',
     'toast',
   ];
   for (const id of ids) {
@@ -2137,6 +2621,8 @@ async function init() {
     state.metrics = initial.cache?.metrics || null;
     state.fetchedAt = initial.cache?.fetchedAt || null;
     state.catalogModels = initial.cache?.catalogModels || [];
+    state.arModelStatus = initial.agentrouterCache?.modelStatus || null;
+    state.arModelFetchedAt = initial.agentrouterCache?.fetchedAt || null;
     state.checkinState = initial.checkinState || null;
     state.authStatus = initial.authStatus || null;
     state.agentrouterState = initial.agentrouterState || null;
@@ -2167,6 +2653,11 @@ async function init() {
     if (message.agentrouterAuthStatus) {
       state.agentrouterAuthStatus = message.agentrouterAuthStatus;
     }
+    if (message.agentrouterModelStatus) {
+      state.arModelStatus = message.agentrouterModelStatus;
+      state.arModelFetchedAt = message.agentrouterModelFetchedAt || Date.now();
+      state.arModelError = null;
+    }
     if (state.activeView === 'checkin') {
       renderCheckinView();
     } else {
@@ -2184,9 +2675,21 @@ async function init() {
   renderMonitorView();
   const today = getLocalDateStr();
   if (isAgentRouterActive()) {
-    const arAuto =
-      state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday(today);
-    await refreshAgentRouter({ isAuto: arAuto, mode: arAuto ? 'auto' : 'sync' });
+    const arWafCooling = Boolean(
+      state.agentrouterState?.lastWafAt &&
+        Date.now() - Number(state.agentrouterState.lastWafAt) < AGENTROUTER_WAF_COOLDOWN_MS
+    );
+    if (arWafCooling) {
+      state.arError = {
+        errorCode: 'WAF_CHALLENGE',
+        message: '站点此前触发了安全校验（退避保护中），可先打开验证页/控制台或点击右上角刷新重试',
+      };
+      renderMonitorView();
+    } else {
+      const arAuto =
+        state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday(today);
+      await refreshAgentRouterAll({ isAuto: arAuto, mode: arAuto ? 'auto' : 'sync' });
+    }
 
     const anyAuthReady =
       state.config?.authMode === 'manual'
@@ -2207,13 +2710,6 @@ async function init() {
     }
   } else {
     await Promise.all([refreshMetrics(), refreshCheckinStatus({ autoCheckin: true })]);
-    const arAuth = state.agentrouterAuthStatus;
-    const arReady =
-      arAuth &&
-      (arAuth.authMode === 'token' ? arAuth.hasAccessToken : arAuth.hasSessionCookie);
-    if (state.config?.agentrouterAutoCheckin !== false && !isAgentRouterCheckedToday(today) && arReady) {
-      refreshAgentRouter({ isAuto: true, mode: 'auto', silent: true });
-    }
   }
 }
 

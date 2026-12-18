@@ -1,10 +1,12 @@
 /** Manifest V3 Service Worker: manages config, cache, badge, site-visit linkage, and API requests. */
 
 import {
+  AGENTROUTER_WAF_COOLDOWN_MS,
   ALARM_NAME,
   DEFAULT_AGENTROUTER_BASE_URL,
   DEFAULT_CONFIG,
   DEFAULT_MODELS,
+  DEFAULT_QUOTA_PER_UNIT,
   HOURS_OPTIONS,
   SITE_IDS,
   STORAGE_KEYS,
@@ -22,10 +24,12 @@ import {
   refreshAccessToken,
 } from './api.js';
 import {
+  fetchAgentRouterModelStatus,
   fetchAgentRouterUserSelf,
   hasAgentRouterSessionCookie,
   inspectAgentRouterAuthStatus,
   isAgentRouterSilentSyncActive,
+  isValidAgentRouterRewardDelta,
   notifyAgentRouterUserSynced,
   reloginAgentRouterViaOAuth,
   resolveAgentRouterOAuthProvider,
@@ -52,9 +56,11 @@ let linkagePending = false;
 let lastLinkageMetricsAt = 0;
 
 let agentRouterCheckinInFlight = null;
+let agentRouterModelStatusInFlight = null;
 let arLinkageTimer = null;
 let arLinkageInFlight = null;
 let arLinkagePending = false;
+let lastArLinkageModelStatusAt = 0;
 
 const INCOGNITO_ACCOUNT_DEFAULTS = {
   authMode: 'auto',
@@ -136,6 +142,16 @@ function sanitizeConfig(raw) {
   merged.agentrouterOauthProvider = ['auto', 'github', 'linuxdo', 'none'].includes(oauthPref)
     ? oauthPref
     : 'auto';
+  if (!['all', 'available', 'issue'].includes(merged.agentrouterFilterBy)) {
+    merged.agentrouterFilterBy = 'all';
+  }
+  if (
+    !['default', 'rate_desc', 'rate_asc', 'ttft_asc', 'latency_asc', 'name_asc'].includes(
+      merged.agentrouterSortBy
+    )
+  ) {
+    merged.agentrouterSortBy = 'default';
+  }
   return merged;
 }
 
@@ -204,7 +220,9 @@ async function getAgentRouterState(baseUrl) {
       todayBaselineDate: null,
       todayBaselineTotal: null,
       lastReloginAt: null,
+      lastReloginAttemptDate: null,
       lastOauthProvider: null,
+      lastWafAt: null,
       records: [],
       lastError: null,
       lastErrorDate: null,
@@ -279,6 +297,39 @@ async function updateCache(patch) {
   return next;
 }
 
+async function getAgentRouterCache() {
+  const { storage } = await getStateStorage();
+  const key = await getScopedStorageKey(STORAGE_KEYS.AGENTROUTER_CACHE);
+  const res = await storage.get(key);
+  return (
+    res?.[key] || {
+      modelStatus: null,
+      fetchedAt: null,
+      baseUrl: null,
+    }
+  );
+}
+
+async function updateAgentRouterCache(patch) {
+  const current = await getAgentRouterCache();
+  const next = { ...current, ...patch };
+  const { storage } = await getStateStorage();
+  const key = await getScopedStorageKey(STORAGE_KEYS.AGENTROUTER_CACHE);
+  await storage.set({ [key]: next });
+  return next;
+}
+
+async function getActiveSiteBadgeData(config) {
+  if (config?.activeSite === SITE_IDS.AGENTROUTER) {
+    const arCache = await getAgentRouterCache();
+    return arCache.modelStatus && arCache.baseUrl === config.agentrouterBaseUrl
+      ? arCache.modelStatus
+      : null;
+  }
+  const cache = await getCache();
+  return cache.metrics && cache.baseUrl === config.baseUrl ? cache.metrics : null;
+}
+
 let globalBadgeCleared = false;
 let currentBadgeSpec = null;
 
@@ -296,15 +347,18 @@ async function clearGlobalActionBadge({ force = false } = {}) {
   }
 }
 
-function computeBadgeSpec(config, normalizedMetrics, isIncognito) {
-  const baseTitle = isIncognito ? 'AnyRouter 模型状态（无痕）' : 'AnyRouter 模型状态';
-  if (!config.badgeEnabled || !normalizedMetrics?.counts) {
+function computeBadgeSpec(config, normalizedStatus, isIncognito) {
+  const isAr = config?.activeSite === SITE_IDS.AGENTROUTER;
+  const siteName = isAr ? 'AgentRouter 模型状态' : 'AnyRouter 模型状态';
+  const baseTitle = isIncognito ? `${siteName}（无痕）` : siteName;
+  if (!config.badgeEnabled || !normalizedStatus?.counts) {
     return { text: '', color: null, title: baseTitle, isIncognito };
   }
 
-  const { available, total, healthy } = normalizedMetrics.counts;
+  const { available, total, healthy } = normalizedStatus.counts;
   if (total === 0) {
-    return { text: '', color: null, title: `${baseTitle}：尚未选择监控模型`, isIncognito };
+    const emptyReason = isAr ? '暂无模型状态数据' : '尚未选择监控模型';
+    return { text: '', color: null, title: `${baseTitle}：${emptyReason}`, isIncognito };
   }
 
   const badgeText = total <= 9 ? `${available}/${total}` : `${available}`;
@@ -364,13 +418,10 @@ async function syncActionBadgeForTab(tabId, tab = null) {
       return;
     }
     if (!currentBadgeSpec) {
-      const [config, cache] = await Promise.all([getConfig(), getCache()]);
+      const config = await getConfig();
+      const badgeData = await getActiveSiteBadgeData(config);
       await clearGlobalActionBadge();
-      currentBadgeSpec = computeBadgeSpec(
-        config,
-        cache.metrics && cache.baseUrl === config.baseUrl ? cache.metrics : null,
-        isIncognito
-      );
+      currentBadgeSpec = computeBadgeSpec(config, badgeData, isIncognito);
     }
     await applyBadgeSpecToTabId(tabId, currentBadgeSpec);
   } catch {
@@ -414,11 +465,14 @@ async function runFetchMetrics(config) {
       fetchedAt,
       baseUrl: config.baseUrl,
     });
-    await updateActionBadge(config, metrics);
+    if (config.activeSite === SITE_IDS.ANYROUTER) {
+      await updateActionBadge(config, metrics);
+    }
     const authStatus = await inspectAuthStatus(config);
     return { ok: true, data: metrics, fetchedAt, authStatus };
   } catch (err) {
     if (
+      config.activeSite === SITE_IDS.ANYROUTER &&
       err instanceof ApiError &&
       (err.code === 'NOT_LOGGED_IN' ||
         err.code === 'MISSING_TOKEN' ||
@@ -698,6 +752,30 @@ function scheduleSiteLinkage() {
   }, 1200);
 }
 
+function computeVerifiedRewardDelta({
+  currentTotal,
+  prevTotal = null,
+  baselineTotal = null,
+  wasCheckedToday = false,
+  quotaPerUnit = DEFAULT_QUOTA_PER_UNIT,
+}) {
+  const cur = Number(currentTotal);
+  if (!Number.isFinite(cur) || cur <= 0) return 0;
+
+  const candidates = [];
+  if (baselineTotal !== null && Number.isFinite(Number(baselineTotal)) && Number(baselineTotal) > 0) {
+    const diff = cur - Number(baselineTotal);
+    if (diff > 0) candidates.push(diff);
+  }
+  if (!wasCheckedToday && prevTotal !== null && Number.isFinite(Number(prevTotal)) && Number(prevTotal) > 0) {
+    const diff = cur - Number(prevTotal);
+    if (diff > 0) candidates.push(diff);
+  }
+
+  const valid = candidates.filter((d) => isValidAgentRouterRewardDelta(d, quotaPerUnit));
+  return valid.length > 0 ? Math.max(...valid) : 0;
+}
+
 async function executeAgentRouterCheckin(
   config,
   { isAuto = false, mode = 'auto', interactive = false } = {}
@@ -716,11 +794,16 @@ async function executeAgentRouterCheckin(
     const prevTotal = prevState.user
       ? (Number(prevState.user.quota) || 0) + (Number(prevState.user.usedQuota) || 0)
       : null;
-    const hasTodayBaseline =
+    const hasValidTodayBaseline =
       prevState.todayBaselineDate === today &&
       prevState.todayBaselineTotal !== null &&
-      Number.isFinite(Number(prevState.todayBaselineTotal));
-    const effectiveBaseline = hasTodayBaseline ? Number(prevState.todayBaselineTotal) : prevTotal;
+      Number.isFinite(Number(prevState.todayBaselineTotal)) &&
+      Number(prevState.todayBaselineTotal) > 0;
+    const effectiveBaseline = hasValidTodayBaseline
+      ? Number(prevState.todayBaselineTotal)
+      : prevTotal !== null && prevTotal > 0
+      ? prevTotal
+      : null;
 
     let effectiveConfig = config;
     const syncUserHandler = async (syncedId) => {
@@ -741,11 +824,18 @@ async function executeAgentRouterCheckin(
     }
 
     const beforeTotal = (Number(firstUser.quota) || 0) + (Number(firstUser.usedQuota) || 0);
-    const nextBaselineTotal = hasTodayBaseline ? Number(prevState.todayBaselineTotal) : beforeTotal;
-    const baselineRef = Number.isFinite(effectiveBaseline) ? effectiveBaseline : beforeTotal;
-    const crossDayDelta =
-      prevTotal !== null && !wasCheckedToday ? Math.max(0, beforeTotal - prevTotal) : 0;
-    const detectedIncrease = Math.max(0, beforeTotal - baselineRef, crossDayDelta);
+    const nextBaselineTotal = hasValidTodayBaseline
+      ? Number(prevState.todayBaselineTotal)
+      : beforeTotal > 0
+      ? beforeTotal
+      : null;
+    const verifiedIncrease = computeVerifiedRewardDelta({
+      currentTotal: beforeTotal,
+      prevTotal,
+      baselineTotal: effectiveBaseline,
+      wasCheckedToday,
+      quotaPerUnit: firstUser.quotaPerUnit,
+    });
 
     const recordMap = new Map();
     for (const r of prevState.records || []) {
@@ -754,11 +844,11 @@ async function executeAgentRouterCheckin(
       }
     }
 
-    // 检测到当日真实余额增加（例如用户在官网手动退出重登），自动补记今日已签到
-    if (detectedIncrease > 0) {
+    // 仅当当日余额增长符合每日签到奖励区间（$20~$30，典型 $25）时才认定为已入账签到
+    if (verifiedIncrease > 0) {
       const todayRewardQuota = wasCheckedToday
-        ? Math.max(Number(prevState.todayRewardQuota) || 0, detectedIncrease)
-        : detectedIncrease;
+        ? Math.max(Number(prevState.todayRewardQuota) || 0, verifiedIncrease)
+        : verifiedIncrease;
       const existingTodayRec = recordMap.get(today) || {};
       recordMap.set(today, {
         ...existingTodayRec,
@@ -782,6 +872,7 @@ async function executeAgentRouterCheckin(
         records,
         lastError: null,
         lastErrorDate: null,
+        lastWafAt: null,
         lastAutoRunAt: isAuto ? Date.now() : prevState.lastAutoRunAt,
       });
       if (isAuto && !wasCheckedToday) {
@@ -797,6 +888,7 @@ async function executeAgentRouterCheckin(
         checkedInToday: true,
         alreadyCheckedIn: wasCheckedToday,
         detectedReward: true,
+        rewardVerified: true,
         quotaAwarded: todayRewardQuota,
         agentrouterState: nextState,
         agentrouterAuthStatus,
@@ -804,11 +896,17 @@ async function executeAgentRouterCheckin(
       };
     }
 
-    const skipSameDayAutoInteraction =
-      isAuto &&
-      effectiveMode === 'auto' &&
+    const wafCooling = Boolean(
+      prevState.lastWafAt && Date.now() - Number(prevState.lastWafAt) < AGENTROUTER_WAF_COOLDOWN_MS
+    );
+    const attemptedReloginToday = prevState.lastReloginAttemptDate === today;
+    const skippedInteractionToday =
       prevState.lastErrorDate === today &&
       prevState.lastError?.startsWith('OAUTH_INTERACTION_REQUIRED:');
+    const skipAutoRelogin =
+      isAuto &&
+      effectiveMode === 'auto' &&
+      (wafCooling || attemptedReloginToday || skippedInteractionToday);
 
     const persistSyncOnly = async ({ preserveError = false } = {}) => {
       const patch = {
@@ -817,6 +915,7 @@ async function executeAgentRouterCheckin(
         lastCheckedAt: Date.now(),
         todayBaselineDate: today,
         todayBaselineTotal: nextBaselineTotal,
+        lastWafAt: null,
       };
       if (!preserveError) {
         patch.lastError = null;
@@ -839,9 +938,9 @@ async function executeAgentRouterCheckin(
     if (
       effectiveMode === 'sync' ||
       (effectiveMode === 'auto' && (wasCheckedToday || !effectiveConfig.agentrouterAutoCheckin)) ||
-      skipSameDayAutoInteraction
+      skipAutoRelogin
     ) {
-      return persistSyncOnly({ preserveError: skipSameDayAutoInteraction });
+      return persistSyncOnly({ preserveError: isAuto && skippedInteractionToday });
     }
 
     if (effectiveConfig.agentrouterAuthMode === 'token') {
@@ -874,22 +973,41 @@ async function executeAgentRouterCheckin(
       lastCheckedAt: Date.now(),
       todayBaselineDate: today,
       todayBaselineTotal: nextBaselineTotal,
+      lastWafAt: null,
     });
 
-    await reloginAgentRouterViaOAuth(effectiveConfig, {
-      provider,
-      interactive: !isAuto && interactive,
-    });
+    try {
+      await reloginAgentRouterViaOAuth(effectiveConfig, {
+        provider,
+        interactive: !isAuto && interactive,
+      });
+    } catch (oauthErr) {
+      const oauthCode = oauthErr instanceof ApiError ? oauthErr.code : 'UNKNOWN_ERROR';
+      if (oauthCode === 'OAUTH_INTERACTION_REQUIRED' || oauthCode === 'OAUTH_CANCELLED') {
+        await updateAgentRouterState(baseUrl, {
+          lastReloginAttemptDate: today,
+          lastWafAt: null,
+        });
+      }
+      throw oauthErr;
+    }
 
-    await sleep(400);
-    let finalUser = firstUser;
+    await sleep(800);
+    let finalUser;
     try {
       finalUser = await fetchAgentRouterUserSelf(effectiveConfig, {
         quotaPerUnit: firstUser.quotaPerUnit,
         onSyncedApiUser: syncUserHandler,
       });
-    } catch {
-      finalUser = firstUser;
+    } catch (postErr) {
+      const postCode = postErr instanceof ApiError ? postErr.code : 'UNKNOWN_ERROR';
+      await updateAgentRouterState(baseUrl, {
+        lastReloginAt: Date.now(),
+        lastReloginAttemptDate: today,
+        lastOauthProvider: provider,
+        ...(postCode === 'WAF_CHALLENGE' ? { lastWafAt: Date.now() } : {}),
+      });
+      throw postErr;
     }
 
     if (finalUser.id && !effectiveConfig.agentrouterApiUser) {
@@ -898,7 +1016,47 @@ async function executeAgentRouterCheckin(
     }
 
     const afterTotal = (Number(finalUser.quota) || 0) + (Number(finalUser.usedQuota) || 0);
-    const reloginDelta = Math.max(0, afterTotal - beforeTotal, afterTotal - baselineRef, crossDayDelta);
+    const reloginDelta = computeVerifiedRewardDelta({
+      currentTotal: afterTotal,
+      prevTotal: beforeTotal > 0 ? beforeTotal : prevTotal,
+      baselineTotal: nextBaselineTotal,
+      wasCheckedToday,
+      quotaPerUnit: finalUser.quotaPerUnit,
+    });
+    const rewardVerified = reloginDelta > 0;
+
+    if (!rewardVerified) {
+      const updatedBaseline = afterTotal > 0 ? afterTotal : nextBaselineTotal;
+      const nextState = await updateAgentRouterState(baseUrl, {
+        user: finalUser,
+        quotaPerUnit: finalUser.quotaPerUnit,
+        lastCheckedAt: Date.now(),
+        todayBaselineDate: today,
+        todayBaselineTotal: updatedBaseline,
+        lastReloginAt: Date.now(),
+        lastReloginAttemptDate: today,
+        lastOauthProvider: provider,
+        lastError: null,
+        lastErrorDate: null,
+        lastWafAt: null,
+        lastAutoRunAt: isAuto ? Date.now() : prevState.lastAutoRunAt,
+      });
+      const agentrouterAuthStatus = await inspectAgentRouterAuthStatus(effectiveConfig, nextState);
+      return {
+        ok: true,
+        checkedInToday: wasCheckedToday,
+        alreadyCheckedIn: wasCheckedToday,
+        reloggedIn: true,
+        rewardVerified: false,
+        provider,
+        quotaAwarded: 0,
+        message: '已完成 OAuth 重登，但余额未增加 $25（可能今日已领过或站点尚未入账，请在控制台核对）',
+        agentrouterState: nextState,
+        agentrouterAuthStatus,
+        config: effectiveConfig,
+      };
+    }
+
     const todayRewardQuota = wasCheckedToday
       ? Math.max(Number(prevState.todayRewardQuota) || 0, reloginDelta)
       : reloginDelta;
@@ -925,23 +1083,20 @@ async function executeAgentRouterCheckin(
       todayBaselineTotal: nextBaselineTotal,
       todayRewardQuota,
       lastReloginAt: Date.now(),
+      lastReloginAttemptDate: today,
       lastOauthProvider: provider,
       records,
       lastError: null,
       lastErrorDate: null,
+      lastWafAt: null,
       lastAutoRunAt: isAuto ? Date.now() : prevState.lastAutoRunAt,
     });
 
     if (isAuto && !wasCheckedToday) {
-      const providerLabel = provider === 'github' ? 'GitHub' : 'Linux.do';
-      const rewardText =
-        todayRewardQuota > 0
-          ? `，到账 ${formatQuotaUsd(todayRewardQuota, finalUser.quotaPerUnit)}`
-          : `，已完成 ${providerLabel} 重登`;
       sendCheckinNotification(
         effectiveConfig,
         'AgentRouter 自动重登签到完成',
-        `今日已完成重登签到${rewardText}`
+        `今日已完成重登签到，到账 ${formatQuotaUsd(todayRewardQuota, finalUser.quotaPerUnit)}`
       );
     }
 
@@ -951,6 +1106,7 @@ async function executeAgentRouterCheckin(
       checkedInToday: true,
       alreadyCheckedIn: false,
       reloggedIn: true,
+      rewardVerified: true,
       provider,
       quotaAwarded: todayRewardQuota,
       agentrouterState: nextState,
@@ -964,9 +1120,103 @@ async function executeAgentRouterCheckin(
   return agentRouterCheckinInFlight;
 }
 
+async function runFetchAgentRouterModelStatus(config, { allowSilentUserSync = true } = {}) {
+  if (agentRouterModelStatusInFlight) {
+    return agentRouterModelStatusInFlight;
+  }
+
+  agentRouterModelStatusInFlight = (async () => {
+    let effectiveConfig = config;
+    const baseUrl = effectiveConfig.agentrouterBaseUrl || DEFAULT_AGENTROUTER_BASE_URL;
+    let arState = await getAgentRouterState(baseUrl);
+
+    const syncUserHandler = async (syncedId) => {
+      if (syncedId && effectiveConfig.agentrouterApiUser !== syncedId) {
+        const saved = await saveConfig({ agentrouterApiUser: syncedId });
+        effectiveConfig = saved.next;
+      }
+    };
+
+    try {
+      const modelStatus = await fetchAgentRouterModelStatus(effectiveConfig, {
+        quotaPerUnit: arState.quotaPerUnit,
+        onSyncedApiUser: syncUserHandler,
+        allowSilentUserSync,
+      });
+      const fetchedAt = Date.now();
+      await updateAgentRouterCache({
+        modelStatus,
+        fetchedAt,
+        baseUrl: effectiveConfig.agentrouterBaseUrl,
+      });
+
+      const statePatch = {};
+      if (arState.lastWafAt) {
+        statePatch.lastWafAt = null;
+      }
+      if (
+        arState.lastError?.startsWith('WAF_CHALLENGE:') ||
+        arState.lastError?.startsWith('MISSING_API_USER:')
+      ) {
+        statePatch.lastError = null;
+        statePatch.lastErrorDate = null;
+      }
+      if (Object.keys(statePatch).length > 0) {
+        arState = await updateAgentRouterState(effectiveConfig.agentrouterBaseUrl, statePatch);
+      }
+
+      if (effectiveConfig.activeSite === SITE_IDS.AGENTROUTER) {
+        await updateActionBadge(effectiveConfig, modelStatus);
+      }
+
+      const agentrouterAuthStatus = await inspectAgentRouterAuthStatus(effectiveConfig, arState);
+      return {
+        ok: true,
+        data: modelStatus,
+        fetchedAt,
+        agentrouterState: arState,
+        agentrouterAuthStatus,
+        config: effectiveConfig,
+      };
+    } catch (err) {
+      const errCode = err instanceof ApiError ? err.code : 'UNKNOWN_ERROR';
+      const errMsg = err?.message || '获取 AgentRouter 模型状态失败';
+      const today = getLocalDateStr();
+
+      if (errCode === 'WAF_CHALLENGE') {
+        arState = await updateAgentRouterState(effectiveConfig.agentrouterBaseUrl, {
+          lastWafAt: Date.now(),
+          lastError: `${errCode}:${errMsg}`,
+          lastErrorDate: today,
+        });
+      } else if (
+        effectiveConfig.activeSite === SITE_IDS.AGENTROUTER &&
+        (errCode === 'NOT_LOGGED_IN' ||
+          errCode === 'MISSING_TOKEN' ||
+          errCode === 'TOKEN_INVALID')
+      ) {
+        await updateActionBadge(effectiveConfig, null);
+      }
+
+      const agentrouterAuthStatus = await inspectAgentRouterAuthStatus(effectiveConfig, arState);
+      return {
+        ok: false,
+        errorCode: errCode,
+        message: errMsg,
+        agentrouterState: arState,
+        agentrouterAuthStatus,
+      };
+    }
+  })().finally(() => {
+    agentRouterModelStatusInFlight = null;
+  });
+
+  return agentRouterModelStatusInFlight;
+}
+
 /**
  * 在开启 AgentRouter 自动签到且今日尚未签到时尝试触发重登签到，
- * 供站点联动与后台定时巡检共用。
+ * 并在 WAF 冷却或同日已尝试重登后自动退避。
  */
 async function maybeAutoCheckinAgentRouter(config, { fromAlarm = false } = {}) {
   let latestConfig = config;
@@ -1012,6 +1262,24 @@ async function maybeAutoCheckinAgentRouter(config, { fromAlarm = false } = {}) {
     };
   }
 
+  if (arState.lastReloginAttemptDate === today) {
+    return {
+      triggered: false,
+      skippedReason: 'ALREADY_ATTEMPTED_TODAY',
+      agentrouterState: arState,
+      config: latestConfig,
+    };
+  }
+
+  if (arState.lastWafAt && Date.now() - Number(arState.lastWafAt) < AGENTROUTER_WAF_COOLDOWN_MS) {
+    return {
+      triggered: false,
+      skippedReason: 'WAF_COOLDOWN',
+      agentrouterState: arState,
+      config: latestConfig,
+    };
+  }
+
   if (
     arState.lastErrorDate === today &&
     arState.lastError?.startsWith('OAUTH_INTERACTION_REQUIRED:')
@@ -1047,7 +1315,7 @@ async function maybeAutoCheckinAgentRouter(config, { fromAlarm = false } = {}) {
     if (res?.config) latestConfig = res.config;
     return {
       triggered: Boolean(res?.reloggedIn || res?.detectedReward),
-      autoCheckedIn: Boolean(res?.reloggedIn || res?.detectedReward),
+      autoCheckedIn: Boolean(res?.rewardVerified),
       alreadyCheckedIn: Boolean(res?.alreadyCheckedIn),
       quotaAwarded: Number(res?.quotaAwarded) || 0,
       agentrouterState: arState,
@@ -1056,13 +1324,12 @@ async function maybeAutoCheckinAgentRouter(config, { fromAlarm = false } = {}) {
   } catch (err) {
     const errCode = err instanceof ApiError ? err.code : 'UNKNOWN_ERROR';
     const errMsg = err?.message || '自动签到失败';
-    if (errCode !== 'WAF_CHALLENGE') {
-      arState = await updateAgentRouterState(latestConfig.agentrouterBaseUrl, {
-        lastError: `${errCode}:${errMsg}`,
-        lastErrorDate: today,
-        lastAutoRunAt: Date.now(),
-      });
-    }
+    arState = await updateAgentRouterState(latestConfig.agentrouterBaseUrl, {
+      lastError: `${errCode}:${errMsg}`,
+      lastErrorDate: today,
+      lastAutoRunAt: Date.now(),
+      ...(errCode === 'WAF_CHALLENGE' ? { lastWafAt: Date.now() } : {}),
+    });
     return {
       triggered: true,
       autoCheckedIn: false,
@@ -1087,14 +1354,36 @@ async function runAgentRouterLinkage() {
       return;
     }
 
-    const latestConfig = arRes.config || config;
-    const arState = arRes.agentrouterState;
-    const agentrouterAuthStatus = await inspectAgentRouterAuthStatus(latestConfig, arState);
-    broadcastDataUpdated({
+    let latestConfig = arRes.config || config;
+    let arState = arRes.agentrouterState;
+    let agentrouterAuthStatus = await inspectAgentRouterAuthStatus(latestConfig, arState);
+
+    let modelRes = null;
+    const nowMs = Date.now();
+    if (arRes.errorCode !== 'WAF_CHALLENGE' && nowMs - lastArLinkageModelStatusAt >= 10_000) {
+      modelRes = await runFetchAgentRouterModelStatus(latestConfig, {
+        allowSilentUserSync: true,
+      });
+      if (modelRes?.ok) {
+        lastArLinkageModelStatusAt = Date.now();
+        if (modelRes.config) latestConfig = modelRes.config;
+        if (modelRes.agentrouterState) arState = modelRes.agentrouterState;
+        if (modelRes.agentrouterAuthStatus) {
+          agentrouterAuthStatus = modelRes.agentrouterAuthStatus;
+        }
+      }
+    }
+
+    const payload = {
       agentrouterState: arState,
       agentrouterAuthStatus,
       config: latestConfig,
-    });
+    };
+    if (modelRes?.ok) {
+      payload.agentrouterModelStatus = modelRes.data;
+      payload.agentrouterModelFetchedAt = modelRes.fetchedAt;
+    }
+    broadcastDataUpdated(payload);
   })().finally(() => {
     arLinkageInFlight = null;
     if (arLinkagePending) {
@@ -1121,52 +1410,62 @@ chrome.runtime.onInstalled.addListener(async () => {
   const config = sanitizeConfig(existing?.[STORAGE_KEYS.CONFIG]);
   await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: config });
   await syncAutoRefreshAlarm(config);
-  const cache = await getCache();
-  await updateActionBadge(
-    config,
-    cache.metrics && cache.baseUrl === config.baseUrl ? cache.metrics : null
-  );
+  const badgeData = await getActiveSiteBadgeData(config);
+  await updateActionBadge(config, badgeData);
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   await clearGlobalActionBadge({ force: true });
   const config = await getConfig();
   await syncAutoRefreshAlarm(config);
-  const cache = await getCache();
-  await updateActionBadge(
-    config,
-    cache.metrics && cache.baseUrl === config.baseUrl ? cache.metrics : null
-  );
+  const badgeData = await getActiveSiteBadgeData(config);
+  await updateActionBadge(config, badgeData);
 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm?.name === ALARM_NAME) {
     const config = await getConfig();
     const metricsRes = await runFetchMetrics(config);
-    const [anyRes, arRes] = await Promise.all([
-      maybeAutoCheckinAnyRouter(config),
-      maybeAutoCheckinAgentRouter(config, { fromAlarm: true }),
-    ]);
+    const anyRes = await maybeAutoCheckinAnyRouter(config);
 
-    if (anyRes.triggered || anyRes.stateUpdated || arRes.triggered) {
+    if (anyRes.triggered || anyRes.stateUpdated) {
       const payload = {};
       if (metricsRes?.ok) {
         payload.metrics = metricsRes.data;
         payload.fetchedAt = metricsRes.fetchedAt;
       }
-      if (anyRes.triggered || anyRes.stateUpdated) {
-        payload.checkinState = anyRes.checkinState;
-        payload.authStatus = await inspectAuthStatus(config);
-      }
-      if (arRes.triggered) {
-        payload.agentrouterState = arRes.agentrouterState;
-        payload.config = arRes.config;
-        payload.agentrouterAuthStatus = await inspectAgentRouterAuthStatus(
-          arRes.config || config,
-          arRes.agentrouterState
-        );
-      }
+      payload.checkinState = anyRes.checkinState;
+      payload.authStatus = await inspectAuthStatus(config);
       broadcastDataUpdated(payload);
+    }
+
+    const arState = await getAgentRouterState(config.agentrouterBaseUrl);
+    const wafCooling = Boolean(
+      arState.lastWafAt && Date.now() - Number(arState.lastWafAt) < AGENTROUTER_WAF_COOLDOWN_MS
+    );
+    if (!wafCooling) {
+      let hasHeadlessArCreds = false;
+      if (config.agentrouterAuthMode === 'token') {
+        hasHeadlessArCreds = Boolean(config.agentrouterAccessToken);
+      } else if (config.agentrouterApiUser) {
+        const { hasSessionCookie } = await hasAgentRouterSessionCookie(config.agentrouterBaseUrl);
+        hasHeadlessArCreds = hasSessionCookie;
+      }
+
+      if (hasHeadlessArCreds) {
+        const modelRes = await runFetchAgentRouterModelStatus(config, {
+          allowSilentUserSync: false,
+        });
+        if (modelRes?.ok) {
+          broadcastDataUpdated({
+            agentrouterModelStatus: modelRes.data,
+            agentrouterModelFetchedAt: modelRes.fetchedAt,
+            agentrouterState: modelRes.agentrouterState,
+            agentrouterAuthStatus: modelRes.agentrouterAuthStatus,
+            config: modelRes.config,
+          });
+        }
+      }
     }
   }
 });
@@ -1208,7 +1507,14 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     scheduleSiteLinkage();
   }
   if (isUrlMatchingBase(tab.url, config.agentrouterBaseUrl)) {
-    scheduleAgentRouterLinkage();
+    try {
+      const path = new URL(tab.url).pathname;
+      if (!path.startsWith('/login') && !path.startsWith('/oauth/')) {
+        scheduleAgentRouterLinkage();
+      }
+    } catch {
+      // ignore invalid URL
+    }
   }
 });
 
@@ -1237,8 +1543,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
     if (type === 'GET_INITIAL_STATE') {
       const config = await getConfig();
-      const [cache, checkinState, authStatus, agentrouterState, isIncognito] = await Promise.all([
+      const [
+        cache,
+        agentrouterCache,
+        checkinState,
+        authStatus,
+        agentrouterState,
+        isIncognito,
+      ] = await Promise.all([
         getCache(),
+        getAgentRouterCache(),
         getCheckinState(config.baseUrl),
         inspectAuthStatus(config),
         getAgentRouterState(config.agentrouterBaseUrl),
@@ -1247,7 +1561,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const agentrouterAuthStatus = await inspectAgentRouterAuthStatus(config, agentrouterState);
       const validMetricsCache =
         cache.metrics && cache.baseUrl === config.baseUrl ? cache : null;
-      await updateActionBadge(config, validMetricsCache?.metrics || null);
+      const validArCache =
+        agentrouterCache.modelStatus &&
+        agentrouterCache.baseUrl === config.agentrouterBaseUrl
+          ? agentrouterCache
+          : null;
+      const badgeData =
+        config.activeSite === SITE_IDS.AGENTROUTER
+          ? validArCache?.modelStatus || null
+          : validMetricsCache?.metrics || null;
+      await updateActionBadge(config, badgeData);
       sendResponse({
         ok: true,
         isIncognito,
@@ -1256,6 +1579,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           metrics: validMetricsCache?.metrics || null,
           fetchedAt: validMetricsCache?.fetchedAt || null,
           catalogModels: cache.catalogModels || [],
+        },
+        agentrouterCache: {
+          modelStatus: validArCache?.modelStatus || null,
+          fetchedAt: validArCache?.fetchedAt || null,
         },
         checkinState,
         authStatus,
@@ -1355,11 +1682,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
     if (type === 'SAVE_CONFIG') {
       const { next, checkinState, agentrouterState } = await saveConfig(message?.config || {});
-      const cache = await getCache();
       if (!next.badgeEnabled) {
         await updateActionBadge(next, null);
-      } else if (cache.metrics && cache.baseUrl === next.baseUrl) {
-        await updateActionBadge(next, cache.metrics);
+      } else {
+        const badgeData = await getActiveSiteBadgeData(next);
+        await updateActionBadge(next, badgeData);
       }
       const [authStatus, agentrouterAuthStatus] = await Promise.all([
         inspectAuthStatus(next),
@@ -1373,6 +1700,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         agentrouterState,
         agentrouterAuthStatus,
       });
+      return;
+    }
+
+    if (type === 'FETCH_AGENTROUTER_MODEL_STATUS') {
+      const config = await getConfig();
+      const result = await runFetchAgentRouterModelStatus(config);
+      sendResponse(result);
       return;
     }
 
@@ -1393,7 +1727,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const errMsg = err?.message || 'AgentRouter 获取用户信息或签到失败';
         const today = getLocalDateStr();
         let arState;
-        if (isAuto && errCode !== 'WAF_CHALLENGE') {
+        if (errCode === 'WAF_CHALLENGE') {
+          arState = await updateAgentRouterState(config.agentrouterBaseUrl, {
+            lastWafAt: Date.now(),
+            lastError: `${errCode}:${errMsg}`,
+            lastErrorDate: today,
+            ...(isAuto ? { lastAutoRunAt: Date.now() } : {}),
+          });
+        } else if (isAuto) {
           arState = await updateAgentRouterState(config.agentrouterBaseUrl, {
             lastError: `${errCode}:${errMsg}`,
             lastErrorDate: today,
@@ -1426,15 +1767,112 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             latestConfig = saved.next;
           }
           notifyAgentRouterUserSynced(origin || latestConfig.agentrouterBaseUrl, apiUser);
-          if (!isAgentRouterSilentSyncActive()) {
-            const arState = await getAgentRouterState(latestConfig.agentrouterBaseUrl);
+
+          const up =
+            message?.userProfile && typeof message.userProfile === 'object'
+              ? message.userProfile
+              : null;
+          if (up && !isAgentRouterSilentSyncActive()) {
             const today = getLocalDateStr();
-            if (
-              latestConfig.agentrouterAutoCheckin &&
-              (arState.lastSuccessDate !== today ||
-                (arState.lastErrorDate === today && arState.lastError?.startsWith('MISSING_API_USER:')))
-            ) {
-              scheduleAgentRouterLinkage();
+            const prevState = await getAgentRouterState(latestConfig.agentrouterBaseUrl);
+            const wasCheckedToday = prevState.lastSuccessDate === today;
+            const unit = Number(prevState.quotaPerUnit) > 0 ? Number(prevState.quotaPerUnit) : DEFAULT_QUOTA_PER_UNIT;
+            const pageUser = {
+              id: apiUser,
+              username: String(up.username || prevState.user?.username || ''),
+              displayName: String(up.displayName || prevState.user?.displayName || apiUser),
+              group: String(up.group || prevState.user?.group || ''),
+              quota: Number(up.quota) || 0,
+              usedQuota: Number(up.usedQuota) || 0,
+              requestCount: Number(up.requestCount) || 0,
+              quotaPerUnit: unit,
+              githubId: String(up.githubId || '').trim(),
+              linuxdoId: String(up.linuxdoId || '').trim(),
+            };
+            const pageTotal = pageUser.quota + pageUser.usedQuota;
+
+            if (pageTotal > 0) {
+              const prevTotal = prevState.user
+                ? (Number(prevState.user.quota) || 0) + (Number(prevState.user.usedQuota) || 0)
+                : null;
+              const hasValidTodayBaseline =
+                prevState.todayBaselineDate === today &&
+                prevState.todayBaselineTotal !== null &&
+                Number.isFinite(Number(prevState.todayBaselineTotal)) &&
+                Number(prevState.todayBaselineTotal) > 0;
+              const effectiveBaseline = hasValidTodayBaseline
+                ? Number(prevState.todayBaselineTotal)
+                : prevTotal !== null && prevTotal > 0
+                ? prevTotal
+                : null;
+              const nextBaselineTotal = hasValidTodayBaseline
+                ? Number(prevState.todayBaselineTotal)
+                : pageTotal;
+
+              const verifiedDelta = computeVerifiedRewardDelta({
+                currentTotal: pageTotal,
+                prevTotal,
+                baselineTotal: effectiveBaseline,
+                wasCheckedToday,
+                quotaPerUnit: unit,
+              });
+
+              const patch = {
+                user: pageUser,
+                quotaPerUnit: unit,
+                lastCheckedAt: Date.now(),
+                todayBaselineDate: today,
+                todayBaselineTotal: nextBaselineTotal,
+                lastWafAt: null,
+              };
+              if (
+                prevState.lastError?.startsWith('WAF_CHALLENGE:') ||
+                prevState.lastError?.startsWith('MISSING_API_USER:')
+              ) {
+                patch.lastError = null;
+                patch.lastErrorDate = null;
+              }
+              if (verifiedDelta > 0) {
+                const todayRewardQuota = wasCheckedToday
+                  ? Math.max(Number(prevState.todayRewardQuota) || 0, verifiedDelta)
+                  : verifiedDelta;
+                const recordMap = new Map();
+                for (const r of prevState.records || []) {
+                  if (r && typeof r.checkin_date === 'string') {
+                    recordMap.set(r.checkin_date, r);
+                  }
+                }
+                const existingRec = recordMap.get(today) || {};
+                recordMap.set(today, {
+                  ...existingRec,
+                  checkin_date: today,
+                  quota_awarded: todayRewardQuota,
+                  quota: pageUser.quota,
+                  used_quota: pageUser.usedQuota,
+                  triggered_at: Date.now(),
+                });
+                patch.lastSuccessDate = today;
+                patch.todayRewardQuota = todayRewardQuota;
+                patch.records = Array.from(recordMap.values())
+                  .sort((a, b) => a.checkin_date.localeCompare(b.checkin_date))
+                  .slice(-90);
+                patch.lastError = null;
+                patch.lastErrorDate = null;
+              }
+
+              const nextArState = await updateAgentRouterState(
+                latestConfig.agentrouterBaseUrl,
+                patch
+              );
+              const agentrouterAuthStatus = await inspectAgentRouterAuthStatus(
+                latestConfig,
+                nextArState
+              );
+              broadcastDataUpdated({
+                agentrouterState: nextArState,
+                agentrouterAuthStatus,
+                config: latestConfig,
+              });
             }
           }
         }

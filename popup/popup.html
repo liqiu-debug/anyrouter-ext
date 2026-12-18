@@ -155,23 +155,58 @@
 
         <div id="agentrouter-home-panel" class="site-body ar-home-panel" hidden>
           <section class="controls-strip">
-            <div id="ar-user-pill" class="ar-user-pill">未同步账号</div>
+            <div class="ar-controls-left">
+              <div id="ar-user-pill" class="ar-user-pill">未同步账号</div>
+              <div id="ar-window-pill" class="ar-window-pill" hidden>24h</div>
+            </div>
             <div class="site-host-pill" id="ar-host-pill" title="当前中转站">agentrouter.org</div>
           </section>
 
-          <section class="ar-summary-grid" aria-label="AgentRouter 余额概览">
+          <section class="ar-summary-grid" aria-label="AgentRouter 状态与余额概览">
             <div class="summary-card">
-              <div class="summary-label">当前余额</div>
-              <div class="summary-value" id="ar-summary-quota">--</div>
+              <div class="summary-label" id="ar-summary-models-label">可用模型</div>
+              <div class="summary-pills" id="ar-summary-distribution">
+                <span class="pill is-healthy">正常 0</span>
+                <span class="pill is-degraded">降级 0</span>
+                <span class="pill is-down">异常 0</span>
+              </div>
             </div>
             <div class="summary-card">
-              <div class="summary-label">累计已用</div>
-              <div class="summary-value" id="ar-summary-used">--</div>
+              <div class="summary-label" id="ar-summary-rate-label">24h 可用率</div>
+              <div class="summary-value" id="ar-summary-rate">--</div>
             </div>
             <div class="summary-card">
-              <div class="summary-label">今日状态</div>
-              <div class="summary-value is-sub" id="ar-summary-today">待触发</div>
+              <div class="summary-label">余额 / 已用</div>
+              <div class="ar-balance-stack">
+                <div class="summary-value" id="ar-summary-quota">--</div>
+                <div class="ar-balance-sub">已用 <span id="ar-summary-used">--</span></div>
+              </div>
             </div>
+          </section>
+
+          <section id="ar-status-banner" class="ar-status-banner" hidden></section>
+
+          <section class="toolbar">
+            <div class="search-wrap">
+              <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <input id="ar-monitor-search" class="search-input" type="search" placeholder="搜索模型或协议..." autocomplete="off" />
+            </div>
+            <div class="filter-pills" id="ar-filter-pills" role="group" aria-label="状态过滤">
+              <button class="chip-btn is-active" type="button" data-filter="all">全部</button>
+              <button class="chip-btn" type="button" data-filter="available">可用</button>
+              <button class="chip-btn" type="button" data-filter="issue">异常</button>
+            </div>
+            <select id="ar-sort-select" class="sort-select" title="排序方式">
+              <option value="default">默认顺序</option>
+              <option value="rate_desc">可用率高→低</option>
+              <option value="rate_asc">可用率低→高</option>
+              <option value="ttft_asc">TTFT 低→高</option>
+              <option value="latency_asc">延迟低→高</option>
+              <option value="name_asc">名称 A→Z</option>
+            </select>
           </section>
 
           <section id="ar-error-banner" class="error-banner" hidden>
@@ -182,21 +217,7 @@
             <div id="ar-error-actions" class="error-actions"></div>
           </section>
 
-          <div class="ar-scroll-body">
-            <div class="panel-card coming-soon-card">
-              <div class="panel-row-between">
-                <span class="panel-label">模型状态监控</span>
-                <span class="status-badge is-nodata">待开发</span>
-              </div>
-              <div class="coming-soon-desc">
-                AgentRouter 的 <code>/api/user/model-status</code> 接口适配待开发，当前已支持每日自动签到与账户余额查看。
-              </div>
-              <div class="coming-soon-actions">
-                <button id="btn-ar-open-pricing" class="ghost-btn is-sm" type="button">打开站内定价页</button>
-                <button id="btn-ar-open-console" class="ghost-btn is-sm" type="button">打开控制台</button>
-              </div>
-            </div>
-          </div>
+          <section id="ar-model-list" class="model-list" aria-live="polite"></section>
         </div>
       </main>
 
@@ -454,7 +475,26 @@
                   <input id="input-ar-token" class="text-input" type="password" placeholder="粘贴系统访问令牌..." autocomplete="off" />
                   <button id="btn-ar-toggle-token" class="ghost-btn" type="button">显示</button>
                 </div>
-                <div class="hint-text">Token 鉴权模式会通过 Authorization: Bearer 调用 /api/user/self。</div>
+                <div class="hint-text">Token 鉴权模式会通过 Authorization: Bearer 调用 /api/user/self 与 /api/user/model-status。</div>
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-row-between">
+                <span class="panel-label">常规选项</span>
+              </div>
+              <label class="checkbox-row">
+                <input id="chk-ar-badge-enabled" type="checkbox" />
+                <span>在扩展图标角标显示可用模型数量</span>
+              </label>
+              <div class="inline-setting-row">
+                <label for="select-ar-auto-refresh">后台定时自动刷新</label>
+                <select id="select-ar-auto-refresh" class="sort-select">
+                  <option value="0">仅打开弹窗时刷新</option>
+                  <option value="1">每 1 分钟</option>
+                  <option value="5">每 5 分钟</option>
+                  <option value="15">每 15 分钟</option>
+                </select>
               </div>
             </div>
 

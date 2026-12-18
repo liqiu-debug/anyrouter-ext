@@ -589,3 +589,270 @@ export function parseCurlCommand(curlText) {
 
   return { baseUrl, hours, models, token };
 }
+
+export const AR_TIER_META = {
+  ok: { label: '可用' },
+  warn: { label: '轻微异常' },
+  degraded: { label: '明显异常' },
+  severe: { label: '严重异常' },
+  bad: { label: '完全不可用' },
+  none: { label: '无调用' },
+};
+
+export const AR_STATUS_META = {
+  operational: { label: '正常', badgeStatus: 'healthy', available: true },
+  degraded: { label: '降级', badgeStatus: 'degraded', available: true },
+  down: { label: '不可用', badgeStatus: 'down', available: false },
+  no_traffic: { label: '无流量', badgeStatus: 'nodata', available: false },
+};
+
+const AR_TIER_TO_STATUS = {
+  ok: 'operational',
+  warn: 'degraded',
+  degraded: 'degraded',
+  severe: 'down',
+  bad: 'down',
+  none: 'no_traffic',
+};
+
+/**
+ * Format AgentRouter success rate percentage with up to 2 decimal places.
+ * @param {number|null|undefined} rate
+ * @returns {string}
+ */
+export function formatArRate(rate) {
+  if (rate === null || rate === undefined || !Number.isFinite(Number(rate))) {
+    return '--';
+  }
+  const n = Number(rate);
+  if (Number.isInteger(n)) {
+    return `${n}%`;
+  }
+  return `${Number(n.toFixed(2))}%`;
+}
+
+/**
+ * Format heartbeat bucket duration in seconds into concise Chinese interval text.
+ * @param {number|null|undefined} bucketSeconds
+ * @returns {string}
+ */
+export function formatBucketDuration(bucketSeconds) {
+  const sec = Math.round(Number(bucketSeconds));
+  if (!Number.isFinite(sec) || sec <= 0) {
+    return '--';
+  }
+  if (sec >= 3600 && sec % 3600 === 0) {
+    return `${sec / 3600}小时`;
+  }
+  if (sec >= 60 && sec % 60 === 0) {
+    return `${sec / 60}分钟`;
+  }
+  return `${sec}秒`;
+}
+
+function parseTimestampMs(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      return n < 1e12 ? n * 1000 : n;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function toFiniteNumberOrNull(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function toPositiveNumberOrNull(raw) {
+  const n = toFiniteNumberOrNull(raw);
+  return n !== null && n > 0 ? n : null;
+}
+
+/**
+ * Normalize `/api/user/model-status` response into deterministic AgentRouter UI data.
+ * @param {object} rawJson
+ */
+export function normalizeAgentRouterModelStatus(rawJson) {
+  const data = rawJson?.data && typeof rawJson.data === 'object' ? rawJson.data : {};
+  const bucketSeconds = toPositiveNumberOrNull(data.bucket_seconds) || 1200;
+  const windowHours = toPositiveNumberOrNull(data.window_hours) || 24;
+  const generatedAt = parseTimestampMs(data.generated_at);
+
+  const rawBanner = data.banner && typeof data.banner === 'object' ? data.banner : null;
+  const bannerText = typeof rawBanner?.text === 'string' ? rawBanner.text.trim() : '';
+  const banner = bannerText
+    ? {
+        level: ['ok', 'warn', 'bad'].includes(rawBanner.level) ? rawBanner.level : 'ok',
+        text: bannerText,
+      }
+    : null;
+
+  const rawModels = Array.isArray(data.models) ? data.models : [];
+  const models = [];
+  const counts = {
+    total: 0,
+    operational: 0,
+    degraded: 0,
+    down: 0,
+    no_traffic: 0,
+    available: 0,
+    healthy: 0,
+  };
+
+  for (const item of rawModels) {
+    if (!item || typeof item !== 'object') continue;
+    const name = String(item.name || item.model_name || '').trim();
+    if (!name) continue;
+
+    const heartbeat = Array.isArray(item.heartbeat)
+      ? item.heartbeat.map((t) =>
+          Object.prototype.hasOwnProperty.call(AR_TIER_META, t) ? t : 'none'
+        )
+      : [];
+    const heartbeatStart = toPositiveNumberOrNull(item.heartbeat_start);
+    const lastHeartbeatTier = heartbeat.length > 0 ? heartbeat[heartbeat.length - 1] : 'none';
+    const currentTier = Object.prototype.hasOwnProperty.call(AR_TIER_META, item.current_tier)
+      ? item.current_tier
+      : lastHeartbeatTier;
+    const status = Object.prototype.hasOwnProperty.call(AR_STATUS_META, item.status)
+      ? item.status
+      : AR_TIER_TO_STATUS[currentTier] || 'no_traffic';
+    const apis = Array.isArray(item.apis)
+      ? item.apis.map((a) => String(a || '').trim()).filter(Boolean)
+      : [];
+    const successRate24h = toFiniteNumberOrNull(item.success_rate_24h);
+    const ttftP90Ms24h = toPositiveNumberOrNull(item.ttft_p90_ms_24h);
+    const avgLatencyMs = toPositiveNumberOrNull(item.avg_latency_ms);
+    const hasData = Boolean(
+      status !== 'no_traffic' ||
+        successRate24h !== null ||
+        heartbeat.some((t) => t !== 'none')
+    );
+
+    models.push({
+      name,
+      status,
+      currentTier,
+      apis,
+      successRate24h,
+      ttftP90Ms24h,
+      avgLatencyMs,
+      heartbeatStart,
+      heartbeat,
+      hasData,
+    });
+
+    counts.total += 1;
+    counts[status] += 1;
+    if (AR_STATUS_META[status]?.available) {
+      counts.available += 1;
+    }
+  }
+  counts.healthy = counts.operational;
+
+  const rawTiles = data.tiles && typeof data.tiles === 'object' ? data.tiles : {};
+  const tiles = {
+    successRate24h: toFiniteNumberOrNull(rawTiles.success_rate_24h),
+    modelsUp: toFiniteNumberOrNull(rawTiles.models_up) ?? counts.available,
+    modelsTotal: toFiniteNumberOrNull(rawTiles.models_total) ?? counts.total,
+  };
+
+  return {
+    bucketSeconds,
+    windowHours,
+    generatedAt,
+    banner,
+    tiles,
+    models,
+    counts,
+  };
+}
+
+/**
+ * Filter and sort normalized AgentRouter model status entries for display.
+ * @param {Array} items
+ * @param {{ query?: string, filterBy?: string, sortBy?: string }} options
+ */
+export function filterAndSortAgentRouterModels(
+  items,
+  { query = '', filterBy = 'all', sortBy = 'default' } = {}
+) {
+  const q = String(query || '').trim().toLowerCase();
+  const filtered = (Array.isArray(items) ? items : []).filter((item) => {
+    if (q) {
+      const nameMatch = item.name.toLowerCase().includes(q);
+      const apiMatch =
+        Array.isArray(item.apis) && item.apis.some((api) => api.toLowerCase().includes(q));
+      if (!nameMatch && !apiMatch) return false;
+    }
+    if (filterBy === 'available') {
+      return item.status === 'operational' || item.status === 'degraded';
+    }
+    if (filterBy === 'issue') {
+      return item.status === 'down' || item.status === 'no_traffic';
+    }
+    return true;
+  });
+
+  if (sortBy === 'default') {
+    return filtered;
+  }
+
+  const sorted = [...filtered];
+  sorted.sort((a, b) => {
+    if (sortBy === 'rate_desc') {
+      const ra = a.successRate24h !== null ? a.successRate24h : -1;
+      const rb = b.successRate24h !== null ? b.successRate24h : -1;
+      if (rb !== ra) return rb - ra;
+      return a.name.localeCompare(b.name);
+    }
+    if (sortBy === 'rate_asc') {
+      const ra = a.successRate24h !== null ? a.successRate24h : 999;
+      const rb = b.successRate24h !== null ? b.successRate24h : 999;
+      if (ra !== rb) return ra - rb;
+      return a.name.localeCompare(b.name);
+    }
+    if (sortBy === 'ttft_asc') {
+      const ta =
+        a.ttftP90Ms24h !== null && a.ttftP90Ms24h > 0
+          ? a.ttftP90Ms24h
+          : Number.POSITIVE_INFINITY;
+      const tb =
+        b.ttftP90Ms24h !== null && b.ttftP90Ms24h > 0
+          ? b.ttftP90Ms24h
+          : Number.POSITIVE_INFINITY;
+      if (ta !== tb) return ta - tb;
+      return a.name.localeCompare(b.name);
+    }
+    if (sortBy === 'latency_asc') {
+      const la =
+        a.avgLatencyMs !== null && a.avgLatencyMs > 0
+          ? a.avgLatencyMs
+          : Number.POSITIVE_INFINITY;
+      const lb =
+        b.avgLatencyMs !== null && b.avgLatencyMs > 0
+          ? b.avgLatencyMs
+          : Number.POSITIVE_INFINITY;
+      if (la !== lb) return la - lb;
+      return a.name.localeCompare(b.name);
+    }
+    if (sortBy === 'name_asc') {
+      return a.name.localeCompare(b.name);
+    }
+    return 0;
+  });
+  return sorted;
+}
